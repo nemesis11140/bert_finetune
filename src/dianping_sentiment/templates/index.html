@@ -28,6 +28,7 @@
       <div class="tabs" role="tablist">
         <button class="tab is-active" data-tab="single" role="tab">单条分析</button>
         <button class="tab" data-tab="batch" role="tab">批量分析</button>
+        <button class="tab" data-tab="csv" role="tab">CSV 文件</button>
       </div>
 
       <!-- 单条 -->
@@ -58,15 +59,28 @@
           <span class="hint" id="hint-batch">已输入 0 条</span>
         </div>
       </div>
+      <div class="panel" id="panel-csv" role="tabpanel">
+        <label class="field-label" for="csv-file">导入评论文件</label>
+        <p class="hint">请选择 UTF-8 编码的 CSV，表头须包含 review 列。仅发送评论内容，其他列保留在本地。</p>
+        <div class="actions">
+          <input type="file" id="csv-file" accept=".csv,text/csv">
+          <button class="btn-ghost" id="csv-template">下载示例模板</button>
+        </div>
+        <div class="actions">
+          <button class="btn-primary" id="csv-run" disabled>开始分析</button>
+          <span class="hint" id="csv-status" role="status">每批最多 {{ max_batch_size }} 条，超过后自动分批</span>
+        </div>
+        <progress id="csv-progress" hidden aria-label="文件分析进度"></progress>
+      </div>
     </section>
 
     <section id="result" class="result" hidden></section>
   </main>
 
   <footer class="footer">
-    <span>Demo：仅正面/负面二分类，不识别中性 · 推理在服务部署机器完成 · 置信度不等于准确率</span>
+    <span>正负面二分类 · 部分客观陈述和低置信度结果需人工复核 · 推理在服务部署机器完成 · 置信度不等于准确率</span>
   </footer>
 
-  <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script type="module" src="{{ url_for('static', filename='app.js') }}"></script>
 </body>
 </html>

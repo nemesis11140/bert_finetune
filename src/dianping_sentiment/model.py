@@ -1,17 +1,11 @@
 """模型加载与推理。
 
-这是**唯一**的推理实现——离线评估（``evaluate.py``）、训练后的抽查（``train.py``）
-和线上服务（``service.py``）都走这里，所以评估指标就是线上行为的忠实反映。
-
-推理路径上的几个提速点（实测单条 119ms → 42ms，批量均摊 121ms → 21ms）：
-1. **动态 padding**：不再把每条都补齐到 ``max_len``（128）。一句 20 字的评价实际只有
-   20 来个 token，原来白算 6 倍算力。改成按 batch 内最长补齐，这是提速的主因。
-2. **``torch.inference_mode()``** 替代 ``no_grad()``，少一层 autograd 记账。
-3. **批量返回顺序**：内部按长度排序后，还原调用方的输入顺序。
-4. **启动预热**：把首次前向的冷启动开销挪到服务启动阶段。
+离线评估、训练抽查和在线服务共用 BERT 推理逻辑。
+批内按原顺序动态补齐，服务层单独处理输入校验和待复核状态。
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 from dataclasses import dataclass, field
@@ -19,8 +13,10 @@ from pathlib import Path
 
 import torch
 from transformers import BertConfig, BertForSequenceClassification, BertTokenizer
+from transformers.modeling_outputs import SequenceClassifierOutput
 
 from . import ID2LABEL, LABEL2ID
+from .data import clean_text
 
 # 实测（12 逻辑核，单条 22 token）：1 线程 72ms / 2 线程 47ms / 4 线程 43ms / 8 线程 36ms。
 # 8 线程往后收益很小（内存带宽瓶颈），所以自动档取 min(8, 核数)，
@@ -72,6 +68,28 @@ def validate_classifier_config(config: BertConfig, max_len: int) -> None:
         raise ValueError("模型必须使用 single_label_classification（单标签二分类）")
     if not 2 <= max_len <= config.max_position_embeddings:
         raise ValueError(f"max_len 必须在 2 到 {config.max_position_embeddings} 之间")
+    if getattr(config, "sentiment_pooling", "pooler") not in ("pooler", "mean"):
+        raise ValueError("不支持的 sentiment_pooling，只允许 pooler 或 mean")
+
+
+class SentimentBertClassifier(BertForSequenceClassification):
+    """兼容原 BERT 分类器，额外支持冻结特征实验的掩码均值池化。"""
+
+    def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, labels=None, **kwargs):
+        if getattr(self.config, "sentiment_pooling", "pooler") == "pooler":
+            return super().forward(input_ids=input_ids, attention_mask=attention_mask,
+                                   token_type_ids=token_type_ids, labels=labels, **kwargs)
+        kwargs.pop("return_dict", None)
+        kwargs.pop("num_items_in_batch", None)
+        output = self.bert(input_ids=input_ids, attention_mask=attention_mask,
+                           token_type_ids=token_type_ids, return_dict=True, **kwargs)
+        mask = (attention_mask.unsqueeze(-1) if attention_mask is not None
+                else torch.ones_like(output.last_hidden_state[:, :, :1]))
+        pooled = (output.last_hidden_state * mask).sum(1) / mask.sum(1).clamp_min(1)
+        logits = self.classifier(self.dropout(pooled))
+        loss = torch.nn.functional.cross_entropy(logits, labels) if labels is not None else None
+        return SequenceClassifierOutput(loss=loss, logits=logits,
+                                        hidden_states=output.hidden_states, attentions=output.attentions)
 
 
 def load_for_training(base_model: str, num_labels: int, device: torch.device):
@@ -79,12 +97,15 @@ def load_for_training(base_model: str, num_labels: int, device: torch.device):
 
     把 id2label/label2id 写进 config，训练产物保存后自带标签语义。
     """
-    return BertForSequenceClassification.from_pretrained(
+    model = SentimentBertClassifier.from_pretrained(
         _require_local_dir(base_model, "预训练权重目录"),
         local_files_only=True, num_labels=num_labels,
         id2label=ID2LABEL, label2id=LABEL2ID,
         problem_type="single_label_classification",
     ).to(device)
+    # 主训练路线始终全参数微调：包括 embedding、全部 encoder 层、pooler 和分类头。
+    model.requires_grad_(True)
+    return model
 
 
 @dataclass(frozen=True)
@@ -95,6 +116,8 @@ class Prediction:
     label_id: int
     confidence: float           # 被选中类别的概率
     probs: dict[str, float]     # 各类别概率：{"负面": .., "正面": ..}
+    original_token_count: int | None = None
+    max_tokens: int | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -102,6 +125,10 @@ class Prediction:
             "label_id": self.label_id,
             "confidence": round(self.confidence, 6),
             "probs": {k: round(v, 6) for k, v in self.probs.items()},
+            "original_token_count": self.original_token_count,
+            "max_tokens": self.max_tokens,
+            "truncated": (self.original_token_count is not None and self.max_tokens is not None
+                          and self.original_token_count > self.max_tokens),
         }
 
 
@@ -130,40 +157,39 @@ def run_inference(model, tokenizer, texts: list[str], device: torch.device,
     抽成独立函数是为了让"训练结束后拿内存里的模型抽查几句"也走这条路径
     （``train.py`` 就是这么用的），不用再维护一份只用于抽查的推理实现。
     """
-    texts = [t for t in texts]
+    texts = [clean_text(t) for t in texts]
     if not texts:
         return InferenceResult(items=[], latency_ms=0.0, batch_size=0)
 
     t0 = time.perf_counter()
 
-    # 保留长度排序和结果还原。当前只计算一个 batch，排序本身不会减少 padding。
-    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
-    encoded = tokenizer(
-        [texts[i] for i in order],
-        truncation=True,
-        max_length=max_len,
-        padding=True,            # 动态 padding：补齐到本批最长，而不是每条都补到 max_len
-        return_tensors="pt",
-    )
+    # 先按完整文本分词，计数不含 padding。单句 BERT 的首尾分别是 [CLS] 和 [SEP]。
+    tokens = tokenizer(texts, truncation=False, padding=False, verbose=False)
+    lengths = [len(ids) for ids in tokens["input_ids"]]
+    for i, length in enumerate(lengths):
+        if length > max_len:
+            for rows in tokens.values():
+                row = rows[i]
+                rows[i] = row[:max_len - 1] + row[-1:]
+    encoded = tokenizer.pad(dict(tokens), padding=True, return_tensors="pt", verbose=False)
     encoded = {k: v.to(device) for k, v in encoded.items()}
     probs = torch.softmax(model(**encoded).logits, dim=-1).cpu()
 
     elapsed_ms = (time.perf_counter() - t0) * 1000
 
-    # 还原调用方传入的顺序
-    items: list[Prediction | None] = [None] * len(texts)
-    for pos, original_index in enumerate(order):
-        row = probs[pos]
+    items = []
+    for row, length in zip(probs, lengths, strict=True):
         label_id = int(torch.argmax(row))
-        items[original_index] = Prediction(
+        items.append(Prediction(
             label=ID2LABEL[label_id],
             label_id=label_id,
             confidence=float(row[label_id]),
+            original_token_count=length,
+            max_tokens=max_len,
             probs={ID2LABEL[i]: float(row[i]) for i in range(len(row))},
-        )
+        ))
 
-    return InferenceResult(items=[x for x in items if x is not None],
-                           latency_ms=elapsed_ms, batch_size=len(texts))
+    return InferenceResult(items=items, latency_ms=elapsed_ms, batch_size=len(texts))
 
 
 class SentimentPredictor:
@@ -188,7 +214,7 @@ class SentimentPredictor:
         self.max_len = max_len
 
         self.tokenizer = load_tokenizer(self.model_dir)
-        self.model = BertForSequenceClassification.from_pretrained(
+        self.model = SentimentBertClassifier.from_pretrained(
             str(self.model_dir), config=model_config, local_files_only=True)
         self.model.to(self.device)
         self.model.eval()
@@ -208,10 +234,18 @@ class SentimentPredictor:
         return (time.perf_counter() - t0) * 1000
 
     def info(self) -> dict:
-        """给 /api/meta 和启动日志用的自描述信息。"""
+        """启动时读取一次，权重指纹可区分同一目录下的不同版本。"""
+        for filename in ("model.safetensors", "pytorch_model.bin"):
+            weights = self.model_dir / filename
+            if weights.is_file():
+                break
+        else:
+            raise FileNotFoundError("找不到用于计算版本的模型权重")
+        with weights.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256")
         return {
-            "model_dir": str(self.model_dir),
             "model_name": self.model_dir.name,
+            "model_version": digest.hexdigest()[:12],
             "device": str(self.device),
             "max_len": self.max_len,
             "num_threads": self.num_threads,

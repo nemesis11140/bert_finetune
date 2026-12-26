@@ -12,8 +12,9 @@ __pycache__/
 # 训练产物与权重
 runs/
 models/
+logs/
+data/
 bert-base-chinese/
-data/processed/
 
 # 本地环境
 .pytest_cache/

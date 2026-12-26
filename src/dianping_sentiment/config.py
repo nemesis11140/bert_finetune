@@ -24,9 +24,9 @@ DEFAULT_CONFIG = PROJECT_ROOT / "config.yaml"
 class DataConfig:
     processed_path: str
     test_sentences_path: str
-    num_per_class: int
     val_ratio: float
     seed: int
+    split_manifest: str = ""
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,7 @@ class TrainConfig:
     weight_decay: float
     logging_steps: int
     seed: int
+    sampling_strategy: str = "random"
 
 
 @dataclass(frozen=True)
@@ -121,7 +122,10 @@ def load_config(path: str | Path | None = None) -> Config:
         raw = yaml.safe_load(f) or {}
 
     try:
-        data = DataConfig(**raw["data"])
+        # 已发布的旧镜像挂载配置和历史训练快照可能仍含模板生成参数。
+        data_options = dict(raw["data"])
+        data_options.pop("num_per_class", None)
+        data = DataConfig(**data_options)
         model = ModelConfig(**raw["model"])
         train = TrainConfig(**raw["train"])
         run = RunConfig(**raw["run"])
@@ -135,12 +139,14 @@ def load_config(path: str | Path | None = None) -> Config:
         raise ValueError(f"config.yaml 的 [serving] 里有不认识的配置项: {sorted(unknown)}")
     serving = _apply_env(ServingConfig(**serving_raw))
 
-    _check_types("data", data, {"num_per_class": int, "val_ratio": float, "seed": int})
+    _check_types("data", data, {"val_ratio": float, "seed": int, "split_manifest": str})
     _check_types("model", model, {"num_labels": int, "max_len": int})
     _check_types("train", train, {
         "batch_size": int, "epochs": int, "learning_rate": float,
-        "weight_decay": float, "logging_steps": int, "seed": int,
+        "weight_decay": float, "logging_steps": int, "seed": int, "sampling_strategy": str,
     })
+    if train.sampling_strategy not in ("random", "group_by_length"):
+        raise ValueError("[train.sampling_strategy] 只支持 random 或 group_by_length")
     if model.num_labels != len(ID2LABEL):
         raise ValueError(f"[model.num_labels] 只支持 {len(ID2LABEL)}，当前 {model.num_labels}")
 
@@ -151,7 +157,6 @@ def load_config(path: str | Path | None = None) -> Config:
         "max_content_length": int, "log_level": str,
     })
     for section, obj, names in (
-        ("data", data, ("num_per_class",)),
         ("train", train, ("batch_size", "epochs", "logging_steps", "learning_rate")),
         ("serving", serving, ("threads", "max_batch_size", "max_text_length", "max_content_length")),
     ):

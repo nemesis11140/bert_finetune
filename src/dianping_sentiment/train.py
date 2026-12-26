@@ -4,13 +4,8 @@
   runs/<时间戳>/     manifest.json（配置+环境）、metrics.json、console.log、曲线
   models/<时间戳>/   模型（权重 + 分词器 + 当时用的 config.yaml 副本）
 
-**不落 checkpoint**（``save_strategy="no"``）。checkpoint 的用途是训练中断后续训，
-但这里单次训练只要两分多钟，重跑一遍比留着断点便宜；而断点每个都带 optimizer
-状态，3 个就是 3.5G，堆在项目目录里纯属占地方。代价是不能断点续训，对 demo 无所谓。
-
-连带地也没有 ``load_best_model_at_end``（它靠磁盘断点还原最优轮），最终保存的是
-**最后一轮**的权重。想改回"存 val 最优"，把 ``save_strategy`` 设成 ``"epoch"``
-并加回 ``load_best_model_at_end=True`` 即可。
+真实数据训练耗时较长，每轮保存 checkpoint，最多保留两份。
+最终产出验证集 F1 最佳轮次的模型。旧版人工短评仅进入训练；显式固定划分可包含单独标记的补充评估短评。
 
 文件后半部分是这个流程自己用到的辅助代码：run 目录与存档、控制台日志 tee、训练曲线。
 它们只服务于训练，没必要单独成模块。
@@ -19,10 +14,12 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import hashlib
 import importlib.metadata
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -31,13 +28,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from sklearn.metrics import accuracy_score, f1_score
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, balanced_accuracy_score
 from sklearn.model_selection import train_test_split
 from transformers import DataCollatorWithPadding, Trainer, TrainingArguments
 
 from . import POSITIVE_ID
 from .config import DEFAULT_CONFIG, Config, load_config
-from .data import SentimentDataset, load_data
+from .data import SentimentDataset, load_items
 from .model import get_device, load_for_training, load_tokenizer, run_inference
 
 
@@ -50,24 +47,83 @@ def compute_metrics(eval_pred):
         "accuracy": accuracy_score(labels, predictions),
         "f1": f1_score(labels, predictions, average="binary",
                        pos_label=POSITIVE_ID, zero_division=0),
+        "macro_f1": f1_score(labels, predictions, average="macro", zero_division=0),
+        "precision": precision_score(labels, predictions, zero_division=0),
+        "recall": recall_score(labels, predictions, zero_division=0),
+        "balanced_accuracy": balanced_accuracy_score(labels, predictions),
     }
 
 
-def _train(cfg: Config, run_dir: Path, device):
+def split_training_items(items: list[dict], val_ratio: float, seed: int, split_manifest: str = ""):
+    """支持独立验证 CSV、历史哈希清单，或对真实评论做分层划分。"""
+    if split_manifest:
+        if Path(split_manifest).suffix.lower() == ".csv":
+            val_items = load_items(split_manifest)
+            train_keys = {clean_text_key(r['text']) for r in items}
+            val_keys = {clean_text_key(r['text']) for r in val_items}
+            if len(train_keys) != len(items) or len(val_keys) != len(val_items) or train_keys & val_keys:
+                raise ValueError("训练/验证 CSV 存在重复文本或跨集合重叠")
+            if any(r.get('dataset','').startswith('synthetic_short_') for r in val_items):
+                raise ValueError("旧版人工短评不能进入验证集")
+            return items, val_items
+        plan = json.loads(Path(split_manifest).read_text(encoding="utf-8"))
+        lookup = {hashlib.sha256(item['text'].encode()).hexdigest(): item for item in items}
+        keys = plan['train'] + plan['validation']
+        if len(lookup) != len(items) or len(set(keys)) != len(keys) or set(keys) != set(lookup):
+            raise ValueError("固定划分与当前文本不匹配或存在重复，需重新审核划分")
+        train_items = [lookup[key] for key in plan['train']]
+        val_items = [lookup[key] for key in plan['validation']]
+        if any(r.get('dataset','').startswith('synthetic_short_') for r in val_items):
+            raise ValueError("人工短评不能进入验证集")
+        return train_items, val_items
+    augmented = [item for item in items if item.get("dataset", "").startswith("synthetic_short_")]
+    real = [item for item in items if not item.get("dataset", "").startswith("synthetic_short_")]
+    train_items, val_items = train_test_split(
+        real, test_size=val_ratio, random_state=seed,
+        stratify=[item["label"] for item in real],
+    )
+    train_items += augmented
+    random.Random(seed).shuffle(train_items)
+    return train_items, val_items
+
+
+def clean_text_key(text):
+    """Text equality for split checks; labels never affect membership."""
+    return re.sub(r"\s+", "", text)
+
+
+def _train(cfg: Config, run_dir: Path, device, resume_from_checkpoint: str | None = None):
     """核心训练流程，返回训练产物供存档。"""
     # 1. 数据加载与切分
-    texts, labels = load_data(cfg.data.processed_path)
-    train_texts, val_texts, train_labels, val_labels = train_test_split(
-        texts, labels,
-        test_size=cfg.data.val_ratio,
-        random_state=cfg.data.seed,
-        stratify=labels,
-    )
-    print(f"数据: 共 {len(texts)} 条 | 训练 {len(train_texts)} | 验证 {len(val_texts)}")
+    items = load_items(cfg.data.processed_path)
+    train_items, val_items = split_training_items(items, cfg.data.val_ratio, cfg.data.seed, cfg.data.split_manifest)
+    train_texts = [item["text"] for item in train_items]
+    train_labels = [item["label"] for item in train_items]
+    val_texts = [item["text"] for item in val_items]
+    val_labels = [item["label"] for item in val_items]
+    def is_authored(item):
+        return item.get("dataset", "").startswith(("synthetic_short_", "authored_short_"))
+    n_synthetic = sum(is_authored(item) for item in train_items)
+    n_val_synthetic = sum(is_authored(item) for item in val_items)
+    print(f"数据: 共 {len(train_items) + len(val_items)} 条 | 训练 {len(train_texts)}（补充短评 {n_synthetic}） | 验证 {len(val_texts)}（补充短评 {n_val_synthetic}）")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with (run_dir / "data_split.json").open("w", encoding="utf-8") as f:
+        json.dump({"n_train": len(train_items), "n_train_synthetic": n_synthetic,
+                   "n_val": len(val_items), "n_val_synthetic": n_val_synthetic,
+                   "seed": cfg.data.seed, "val_ratio": cfg.data.val_ratio}, f, indent=2)
 
     # 2. 模型与数据集
     tokenizer = load_tokenizer(cfg.model.base_model)
     model = load_for_training(cfg.model.base_model, cfg.model.num_labels, device)
+    frozen = [name for name, param in model.named_parameters() if not param.requires_grad]
+    if frozen:
+        raise ValueError(f"主训练路线要求全参数微调，但发现冻结参数: {frozen[:5]}")
+    parameter_audit = {"strategy": "full_parameter_finetuning", "frozen_parameter_names": frozen,
+                       "total_parameters": sum(p.numel() for p in model.parameters()),
+                       "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
+                       "trainable_names": [name for name, p in model.named_parameters() if p.requires_grad]}
+    (run_dir / "parameter_audit.json").write_text(json.dumps(parameter_audit, indent=2), encoding="utf-8")
+    print(f"全参数微调: {parameter_audit['trainable_parameters']:,}/{parameter_audit['total_parameters']:,} 参数参与训练，冻结 0")
     train_ds = SentimentDataset(train_texts, train_labels, tokenizer, cfg.model.max_len)
     val_ds = SentimentDataset(val_texts, val_labels, tokenizer, cfg.model.max_len)
 
@@ -76,7 +132,11 @@ def _train(cfg: Config, run_dir: Path, device):
     training_args = TrainingArguments(
         output_dir=str(run_dir),
         eval_strategy="epoch",     # 每轮评一次验证集，指标进 metrics.json 和曲线图
-        save_strategy="no",        # 不落 checkpoint，理由见模块 docstring
+        save_strategy="epoch",
+        save_total_limit=2,
+        load_best_model_at_end=True,
+        metric_for_best_model="f1",
+        greater_is_better=True,
         learning_rate=cfg.train.learning_rate,
         per_device_train_batch_size=cfg.train.batch_size,
         per_device_eval_batch_size=cfg.train.batch_size,
@@ -87,6 +147,7 @@ def _train(cfg: Config, run_dir: Path, device):
         seed=cfg.train.seed,
         data_seed=cfg.train.seed,
         fp16=torch.cuda.is_available(),
+        train_sampling_strategy=cfg.train.sampling_strategy,
     )
     trainer = Trainer(
         model=model,
@@ -99,7 +160,15 @@ def _train(cfg: Config, run_dir: Path, device):
 
     print(f"🚀 开始训练（每 {max(1, cfg.train.logging_steps)} 步打印一次 loss，"
           f"共 {steps_per_epoch * cfg.train.epochs} 步）")
-    trainer.train()
+    trainer.train(resume_from_checkpoint=resume_from_checkpoint)
+    # 用 from_pretrained 的完整键名转换恢复最优权重。部分本地 BERT 权重保留
+    # LayerNorm.gamma/beta 命名，Trainer 的直接 state_dict 恢复会漏掉这些参数。
+    if trainer.state.best_model_checkpoint:
+        best_model = load_for_training(trainer.state.best_model_checkpoint, cfg.model.num_labels, device)
+        trainer.model.load_state_dict(best_model.state_dict(), strict=True)
+        trainer.model.eval()
+        del best_model
+        print(f"已完整恢复最佳检查点: {trainer.state.best_model_checkpoint}")
 
     return trainer, tokenizer, trainer.state.log_history, len(train_texts), len(val_texts)
 
@@ -121,8 +190,9 @@ def _print_summary(log_history: list[dict]) -> None:
             f1_txt = f"{f1:.4f}" if isinstance(f1, (int, float)) else "-"
             print(f"  epoch {h.get('epoch') or 0:.1f}: loss={h['eval_loss']:.4f}  "
                   f"accuracy={acc_txt}  f1={f1_txt}")
-        best = min(eval_entries, key=lambda h: h["eval_loss"])
-        print(f"最优: epoch {best.get('epoch') or 0:.1f}, eval_loss={best['eval_loss']:.4f}")
+        best = max(eval_entries, key=lambda h: h["eval_f1"])
+        print(f"最优（按验证 F1）: epoch {best.get('epoch') or 0:.1f}, "
+              f"f1={best['eval_f1']:.4f}, eval_loss={best['eval_loss']:.4f}")
     print("=" * 60)
 
 
@@ -184,11 +254,16 @@ def save_manifest(run_dir: str | Path, cfg: Config, extra: dict) -> Path:
         "packages": _package_versions(),
         "device": extra.get("device"),
         "data": {
-            "num_per_class": cfg.data.num_per_class,
+            "processed_path": cfg.data.processed_path,
+            "processed_sha256": hashlib.sha256(Path(cfg.data.processed_path).read_bytes()).hexdigest(),
+            "test_sentences_path": cfg.data.test_sentences_path,
             "val_ratio": cfg.data.val_ratio,
             "seed": cfg.data.seed,
             "n_train": extra.get("n_train"),
             "n_val": extra.get("n_val"),
+            "split_manifest": cfg.data.split_manifest,
+            "split_manifest_sha256": (hashlib.sha256(Path(cfg.data.split_manifest).read_bytes()).hexdigest()
+                                      if cfg.data.split_manifest else None),
         },
         "model": {
             "base_model": cfg.model.base_model,
@@ -202,6 +277,8 @@ def save_manifest(run_dir: str | Path, cfg: Config, extra: dict) -> Path:
             "weight_decay": cfg.train.weight_decay,
             "logging_steps": cfg.train.logging_steps,
             "seed": cfg.train.seed,
+            "strategy": "full_parameter_finetuning",
+            "sampling_strategy": cfg.train.sampling_strategy,
         },
     }
     path = Path(run_dir) / "manifest.json"
@@ -388,7 +465,7 @@ def replot_from_metrics(metrics_path: str | Path) -> bool:
 
 # ==================== 入口 ====================
 
-def main(config_path: str | Path | None = None) -> None:
+def main(config_path: str | Path | None = None, resume_from_checkpoint: str | None = None) -> tuple[Path, Path]:
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -404,7 +481,9 @@ def main(config_path: str | Path | None = None) -> None:
     print(f"📂 本次运行目录: {run_dir}")
 
     with tee_console(run_dir / "console.log"):
-        trainer, tokenizer, log_history, n_train, n_val = _train(cfg, run_dir, device)
+        shutil.copy(config_path or DEFAULT_CONFIG, run_dir / "train.yaml")
+        save_manifest(run_dir, cfg, extra={"run_name": run_name, "device": str(device)})
+        trainer, tokenizer, log_history, n_train, n_val = _train(cfg, run_dir, device, resume_from_checkpoint)
 
         # 存档：manifest / metrics / 曲线图
         save_manifest(run_dir, cfg, extra={
@@ -423,10 +502,11 @@ def main(config_path: str | Path | None = None) -> None:
         trainer.model.save_pretrained(model_dir)
         tokenizer.save_pretrained(model_dir)
         # 模型目录里附带一份当时用的配置，让模型"自描述"
-        shutil.copy(config_path or DEFAULT_CONFIG, model_dir / "train.yaml")
+        shutil.copy(run_dir / "train.yaml", model_dir / "train.yaml")
         print(f"✅ 模型已保存: {model_dir}")
 
         _print_summary(log_history)
         _print_test_samples(cfg, trainer.model, tokenizer, device)
 
     print(f"\n✅ 全部完成。存档: {run_dir}")
+    return run_dir, model_dir

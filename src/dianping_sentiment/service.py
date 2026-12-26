@@ -12,21 +12,23 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request
 
-from . import ID2LABEL, POSITIVE_ID, __version__
+from . import ID2LABEL, NEGATIVE_ID, POSITIVE_ID, __version__
 from .config import Config, load_config, resolve_model_dir
-from .model import SentimentPredictor, InferenceResult
+from .model import SentimentPredictor
+from .review import REASONS, decision, precheck
 
 APP_TITLE = "大众点评客户评价情感分析"
 
-# 页面上的示例句：故意挑了转折、反讽这类容易踩坑的，方便一眼看出模型能力边界
+# 页面演示与训练、回归和选模用例分开维护。
 SAMPLES = [
-    "这家店环境一般，不过菜是真好吃，强烈推荐",
-    "这电影真好看，看得我昏昏欲睡",
-    "服务态度真是太好了，好到让我想投诉",
-    "份量足价格实惠，老板还送了小菜，下次还来",
+    "店面不大，现包的虾饺倒是鲜得很，下次还会来",
+    "上菜真够快的，隔壁桌都吃完了我的汤还没来",
+    "服务态度很差，问个菜名都嫌我烦",
+    "中午点了一份牛肉面",
 ]
 
 logger = logging.getLogger("dianping_sentiment")
@@ -51,24 +53,17 @@ def _extract_single(payload: object, max_text_length: int = 4096) -> str:
 
 
 def _extract_batch(payload: object, max_batch_size: int, max_text_length: int = 4096) -> list[str]:
-    """允许两种形式：``{"texts": [...]}`` 或 ``{"texts": "一行一条的字符串"}``
-    （页面上的批量输入框就是多行 textarea，直接传字符串更省事）。"""
+    """仅接收字符串数组，保留每一项的原始索引。"""
     if not isinstance(payload, dict):
         raise ValidationError("请求体必须是 JSON 对象")
     raw = payload.get("texts")
 
-    if isinstance(raw, str):
-        candidates = raw.splitlines()
-    elif isinstance(raw, list):
-        candidates = raw
-    else:
-        raise ValidationError("字段 texts 必须是数组或字符串")
-
-    if any(not isinstance(x, str) for x in candidates):
+    if not isinstance(raw, list):
+        raise ValidationError("字段 texts 必须是字符串数组")
+    if any(not isinstance(x, str) for x in raw):
         raise ValidationError("texts 数组中的每一项必须是字符串")
-    texts = [x.strip() for x in candidates]
-    texts = [t for t in texts if t]
-    if not texts:
+    texts = [x.strip() for x in raw]
+    if not any(texts):
         raise ValidationError("texts 里没有有效内容")
     if len(texts) > max_batch_size:
         raise ValidationError(f"一次最多分析 {max_batch_size} 条，当前 {len(texts)} 条")
@@ -79,38 +74,38 @@ def _extract_batch(payload: object, max_batch_size: int, max_text_length: int = 
 
 # ==================== 响应构造 ====================
 
-def _summarize(items: list) -> dict:
-    """情绪分布汇总，给前端画占比条用。"""
+def _analyze(predictor, texts: list[str], *, single=False) -> dict:
+    checks = [precheck(text) for text in texts]
+    if single and checks[0] == "invalid":
+        raise ValidationError(REASONS["invalid"])
+
+    eligible = [t for t, status in zip(texts, checks) if status is None]
+    result = predictor.predict(eligible) if eligible else None
+    predictions = iter(result.items if result else [])
+    items = [decision(status) if status else decision(prediction=next(predictions))
+             for status in checks]
+    latency = result.latency_ms if result else 0.0
+    logger.info("分析 %d 条，模型推理 %d 条，耗时 %.1f ms", len(texts), len(eligible), latency)
+    if single:
+        return {"prediction": items[0], "latency_ms": round(latency, 2)}
+
     total = len(items)
-    positive = sum(1 for x in items if x.label_id == POSITIVE_ID)
-    negative = total - positive
+    positive = sum(item["label_id"] == POSITIVE_ID for item in items)
+    negative = sum(item["label_id"] == NEGATIVE_ID for item in items)
+    review = sum(item["needs_review"] for item in items)
+    invalid = sum(item["status"] == "invalid" for item in items)
     return {
-        "total": total,
-        "positive": positive,
-        "negative": negative,
-        "positive_ratio": round(positive / total, 4) if total else 0.0,
-        "negative_ratio": round(negative / total, 4) if total else 0.0,
+        "items": [{"index": i, **item} for i, item in enumerate(items)],
+        "summary": {
+            "total": total, "positive": positive, "negative": negative,
+            "needs_review": review, "invalid": invalid,
+            "positive_ratio": round(positive / total, 4),
+            "negative_ratio": round(negative / total, 4),
+        },
+        "latency_ms": round(latency, 2),
+        "per_item_ms": round(latency / total, 2),
     }
 
-
-def _single_response(result: InferenceResult) -> dict:
-    return {"prediction": result.items[0].to_dict(), "latency_ms": round(result.latency_ms, 2)}
-
-
-def _batch_response(result: InferenceResult) -> dict:
-    """批量响应：逐条结果 + 汇总。
-
-    ``latency_ms`` 是整批耗时，``per_item_ms`` 才是分摊后的单条成本。
-    """
-    return {
-        "items": [{"index": i, **p.to_dict()} for i, p in enumerate(result.items)],
-        "summary": _summarize(result.items),
-        "latency_ms": round(result.latency_ms, 2),
-        "per_item_ms": round(result.per_item_ms, 2),
-    }
-
-
-# ==================== 应用 ====================
 
 def _setup_logging(level: str) -> None:
     """配置根 logger。服务进程只配一次，重复调用不会叠加 handler。"""
@@ -206,26 +201,29 @@ def create_app(config: Config | None = None, predictor: SentimentPredictor | Non
     @app.get("/api/meta")
     def meta():
         """当前生效的模型/运行环境，页面右上角展示的就是它。"""
-        return jsonify({"app": APP_TITLE, "version": __version__, **predictor.info(),
-                        "labels": ID2LABEL, "max_batch_size": cfg.serving.max_batch_size,
-                        "max_text_length": cfg.serving.max_text_length})
+        return jsonify({
+            "app": APP_TITLE,
+            "version": __version__,
+            "model": Path(cfg.model.base_model).name,
+            "model_version": info["model_version"],
+            "task": "sentiment-classification",
+            "device": info["device"],
+            "labels": ID2LABEL,
+            "max_tokens": info["max_len"],
+            "max_batch_size": cfg.serving.max_batch_size,
+            "max_text_length": cfg.serving.max_text_length,
+        })
 
     @app.post("/api/predict")
     def predict_single():
         text = _extract_single(request.get_json(silent=True), cfg.serving.max_text_length)
-        result = predictor.predict_one(text)
-        logger.info("单条分析: %d 字 -> %s (%.1f ms)",
-                    len(text), result.items[0].label, result.latency_ms)
-        return jsonify({"text": text, **_single_response(result)})
+        return jsonify({"text": text, **_analyze(predictor, [text], single=True)})
 
     @app.post("/api/predict_batch")
     def predict_batch():
         texts = _extract_batch(request.get_json(silent=True), cfg.serving.max_batch_size,
                                cfg.serving.max_text_length)
-        result = predictor.predict(texts)
-        logger.info("批量分析: %d 条 -> 整批 %.1f ms / 单条 %.1f ms",
-                    len(texts), result.latency_ms, result.per_item_ms)
-        return jsonify({"texts": texts, **_batch_response(result)})
+        return jsonify({"texts": texts, **_analyze(predictor, texts)})
 
     return app
 

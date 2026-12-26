@@ -10,14 +10,15 @@ wheels/
 .venv
 .env
 .env.*
-!.env.example
 
-# 训练产物（可由 scripts/cli.py generate 再生成）
-data/processed/
+# 本地真实评论集；公开示例单独维护
+/data/*.csv
+!/data/example.csv
 
 # 每次训练的完整存档 + 正式产出的模型（体积大、可复现）
 runs/
 models/
+/logs/
 
 # 预训练权重（体积大，需自行下载，不入库）
 bert-base-chinese/

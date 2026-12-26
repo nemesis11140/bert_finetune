@@ -4,14 +4,14 @@
 
 模块划分（够用就好，不搞分层）：
 - ``config``    读根目录 config.yaml
-- ``data``      合成训练数据 + Dataset
+- ``data``      读取与清洗评论 + Dataset
 - ``model``     模型加载 + 推理（训练评估和线上服务共用同一套推理代码）
 - ``train``     训练 + run 存档 + 训练曲线
 - ``evaluate``  批量评估 / 交互式预测
 - ``service``   Flask 服务：REST API + 页面
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 # 标签映射：训练、评估、服务三处共用，避免同一个映射散落多份对不上
 ID2LABEL: dict[int, str] = {0: "负面", 1: "正面"}

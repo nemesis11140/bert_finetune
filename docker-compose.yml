@@ -5,22 +5,28 @@
 #   docker compose logs -f api
 #   docker compose down
 #
-# 固定模型版本（不写就自动取挂载进来的 models/ 下最新一版）：
-#   DS_MODEL_DIR=/app/models/20260917-192434 docker compose up -d
+# 服务器直接运行已发布镜像（无需源码或 Dockerfile）：
+#   docker compose pull api
+#   docker compose up -d --no-build api
+#
+# 固定模型版本（不写就遵循 config.yaml；两处均为空时选最新目录）：
+#   DS_MODEL_DIR=/app/models/origin384_v4/20261102-140716 docker compose up -d
 #
 # 训练 / 评估（profile 里的服务，不会跟着 up 一起起）：
 #   docker compose run --rm train               # 训练
-#   docker compose run --rm train generate      # 生成数据
 #   docker compose run --rm train evaluate      # 评估
 #   产物落在宿主机；切换已加载的模型需要重建 API 容器，不需要重建镜像。
 
 services:
   api:
     build: .
-    image: ${DS_IMAGE:-dianping-sentiment:latest}
+    image: ${DS_IMAGE:-zcong11140/dianping-sentiment:latest}
     container_name: dianping-api
+    init: true
+    entrypoint: ["python", "/app/scripts/log_container.py", "/app/logs/api.log"]
+    command: ["python", "scripts/cli.py", "serve"]
     ports:
-      - "${DS_BIND_ADDRESS:-127.0.0.1}:${DS_PORT:-8000}:8000"
+      - "${DS_BIND_ADDRESS:-0.0.0.0}:${DS_PORT:-8000}:8000"
     environment:
       DS_HOST: 0.0.0.0
       DS_PORT: "8000"
@@ -34,6 +40,7 @@ services:
       - ./models:/app/models:ro
       # 配置挂进来，调线程数/批量上限不用重建镜像
       - ./config.yaml:/app/config.yaml:ro
+      - ./logs:/app/logs
     restart: unless-stopped
     logging:
       driver: json-file
@@ -45,7 +52,7 @@ services:
   train:
     profiles: ["train"]
     build: .
-    image: ${DS_IMAGE:-dianping-sentiment:latest}
+    image: ${DS_IMAGE:-zcong11140/dianping-sentiment:latest}
     # Linux 上可设为宿主用户 UID/GID，避免训练产物归 root 所有。
     user: "${DS_TRAIN_UID:-0}:${DS_TRAIN_GID:-0}"
     entrypoint: ["python", "scripts/cli.py"]
@@ -58,6 +65,6 @@ services:
     volumes:
       - ./config.yaml:/app/config.yaml:ro
       - ./bert-base-chinese:/app/bert-base-chinese:ro  # 预训练权重，只读
-      - ./data:/app/data                              # 读写：生成的数据要落盘
+      - ./data:/app/data                              # 当前数据、固定划分及准备输入
       - ./runs:/app/runs                              # 训练存档
       - ./models:/app/models                          # 产出模型，服务直接读得到

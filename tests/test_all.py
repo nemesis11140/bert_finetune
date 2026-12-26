@@ -1,12 +1,8 @@
 """冒烟测试（不依赖 pytest，直接运行: uv run python tests/test_all.py）。
 
-覆盖两块：
-1. 数据生成——数量、类别、去重、占位符完整性、转折句式是否真的进了生成流程。
-2. 服务层——配置加载与环境变量覆盖、请求校验、响应结构，
-   以及**动态 padding 是否改变了预测**（提速的核心风险点，用测试集逐条比对）。
+覆盖数据读取、配置、模型训练与推理、HTTP 服务和部署辅助功能。
 """
 import os
-import re
 import sys
 import tempfile
 
@@ -20,80 +16,27 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 from dianping_sentiment import data as dg
 
 
-def test_generate_small():
+def test_csv_loading_preserves_text_labels_and_rejects_bad_records():
+    import csv
+    from pathlib import Path
+
     with tempfile.TemporaryDirectory() as tmp:
-        out = os.path.join(tmp, "data.json")
-        stats = dg.generate(out, num_per_class=20, seed=42)
-        assert stats["total"] == 40, stats
-        assert stats["positive"] == 20
-        assert stats["negative"] == 20
-        assert stats["unique"] == 40, "生成的句子不应重复"
-
-        import json
-
-        with open(out, encoding="utf-8") as f:
-            items = json.load(f)
-        labels = {it["label"] for it in items}
-        assert labels == {0, 1}
-
-
-def test_no_leftover_placeholders():
-    with tempfile.TemporaryDirectory() as tmp:
-        out = os.path.join(tmp, "data.json")
-        dg.generate(out, num_per_class=50, seed=42)
-
-        import json
-
-        with open(out, encoding="utf-8") as f:
-            items = json.load(f)
-        leftover = [it["text"] for it in items if re.search(r"\{[a-z_]+\}", it["text"])]
-        assert not leftover, f"存在未替换的占位符: {leftover}"
-
-
-def test_all_placeholders_have_word_pool():
-    """每个模板的占位符都要在词库里有对应键，否则会漏出字面量 {xxx}。
-
-    比随机抽样更可靠：新加模板写错 key 时立刻报错，不用等生成时碰运气。
-    """
-    groups = [
-        (dg.positive_templates + dg.positive_negation_templates + dg.positive_contrast_templates,
-         dg.positive_words),
-        (dg.negative_templates + dg.negative_negation_templates
-         + dg.negative_contrast_templates + dg.negative_sarcasm_templates,
-         dg.negative_words),
-    ]
-    for templates, pool in groups:
-        for t in templates:
-            for key in re.findall(r"\{([a-z_]+)\}", t):
-                assert key in pool, f"模板 {t!r} 的占位符 {{{key}}} 在词库里没有对应项"
-
-
-def test_contrast_templates_reachable():
-    """转折句式必须真的进了生成流程（否则模型又会退化成"见褒义即正面"）。"""
-    with tempfile.TemporaryDirectory() as tmp:
-        out = os.path.join(tmp, "data.json")
-        dg.generate(out, num_per_class=500, seed=7)
-
-        import json
-
-        with open(out, encoding="utf-8") as f:
-            items = json.load(f)
-        contrast = [it for it in items if any(w in it["text"] for w in ("但", "却", "不过", "可惜", "好在"))]
-        assert len(contrast) >= 20, f"转折句式样本过少: {len(contrast)} 条"
-        # 转折句必须两类都有，不能只教模型往一边倒
-        assert {it["label"] for it in contrast} == {0, 1}, "转折句式只覆盖了单一类别"
-
-
-def test_no_empty_text():
-    with tempfile.TemporaryDirectory() as tmp:
-        out = os.path.join(tmp, "data.json")
-        dg.generate(out, num_per_class=50, seed=42)
-
-        import json
-
-        with open(out, encoding="utf-8") as f:
-            items = json.load(f)
-        assert all(it["text"].strip() for it in items)
+        path = Path(tmp) / "reviews.csv"
+        with path.open("w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["sentence", "label", "dataset"])
+            writer.writerows([['好吃,而且"便宜"\\n会再来', "1", "dianping"],
+                              ["服务\r\n差\\\\r再也不来", "0", "dianping"]])
+        assert dg.load_data(path) == (['好吃,而且"便宜"会再来', "服务差再也不来"], [1, 0])
+        for bad in ("sentence,label\n评论,2\n", "sentence,label\n评论,1,多余列\n",
+                    "sentence,label\n评论\n", "sentence,label\n\\n,0\n"):
+            path.write_text(bad, encoding="utf-8")
+            try:
+                dg.load_data(path)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"应拒绝非法 CSV: {bad!r}")
 
 
 # ==================== 服务层 ====================
@@ -106,14 +49,14 @@ from dianping_sentiment.config import (  # noqa: E402
 from dianping_sentiment.model import InferenceResult, Prediction  # noqa: E402
 
 CONFIG_PATH = os.path.join(ROOT, "config.yaml")
-TEST_SENTENCES = os.path.join(ROOT, "data", "test_sentences.json")
+TEST_SENTENCES = os.path.join(ROOT, "data", "test.csv")
 
 
 def _fake_config(models_dir="models", serving_model_dir=""):
     """造一个只用于测路径解析的 Config，不读磁盘。"""
     return Config(
         data=DataConfig(processed_path="x", test_sentences_path="y",
-                        num_per_class=1, val_ratio=0.2, seed=42),
+                        val_ratio=0.2, seed=42),
         model=ModelConfig(base_model="m", num_labels=2, max_len=128),
         train=TrainConfig(batch_size=1, epochs=1, learning_rate=1e-5,
                           weight_decay=0.0, logging_steps=1, seed=42),
@@ -126,7 +69,7 @@ def test_config_loads_and_env_overrides_win():
     cfg = config_mod.load_config(CONFIG_PATH)
     assert cfg.serving.port == 8000
     assert cfg.serving.max_batch_size == 64
-    assert cfg.model.max_len == 128
+    assert cfg.model.max_len == 384
 
     # 环境变量优先级最高（容器部署靠它切模型）
     os.environ["DS_PORT"] = "9001"
@@ -143,12 +86,12 @@ def test_config_loads_and_env_overrides_win():
 
 
 def test_config_tolerates_partial_serving_section():
-    """serving 段可以只写一半，缺的项走默认值。"""
+    """旧配置可继续挂载，已删除的生成参数不进入运行时配置。"""
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "config.yaml")
         with open(path, "w", encoding="utf-8") as f:
             f.write(
-                "data: {processed_path: a, test_sentences_path: b, num_per_class: 1,"
+                "data: {processed_path: a, test_sentences_path: b, num_per_class: 200,"
                 " val_ratio: 0.2, seed: 1}\n"
                 "model: {base_model: m, num_labels: 2, max_len: 128}\n"
                 "train: {batch_size: 1, epochs: 1, learning_rate: 0.00001,"
@@ -158,6 +101,7 @@ def test_config_tolerates_partial_serving_section():
             )
         cfg = config_mod.load_config(path)
         assert cfg.serving.port == 8123
+        assert not hasattr(cfg.data, "num_per_class")
         assert cfg.serving.host == "127.0.0.1"
         assert cfg.serving.max_batch_size == 64
 
@@ -167,7 +111,7 @@ def test_config_rejects_missing_section_and_typo():
         path = os.path.join(tmp, "config.yaml")
         # 少一整段 → 报错要指出缺哪段，而不是抛裸 KeyError
         with open(path, "w", encoding="utf-8") as f:
-            f.write("data: {processed_path: a, test_sentences_path: b, num_per_class: 1,"
+            f.write("data: {processed_path: a, test_sentences_path: b,"
                     " val_ratio: 0.2, seed: 1}\n")
         try:
             config_mod.load_config(path)
@@ -179,7 +123,7 @@ def test_config_rejects_missing_section_and_typo():
         # serving 段里写错字段名 → 明确报错，而不是被静默忽略
         with open(path, "w", encoding="utf-8") as f:
             f.write(
-                "data: {processed_path: a, test_sentences_path: b, num_per_class: 1,"
+                "data: {processed_path: a, test_sentences_path: b,"
                 " val_ratio: 0.2, seed: 1}\n"
                 "model: {base_model: m, num_labels: 2, max_len: 128}\n"
                 "train: {batch_size: 1, epochs: 1, learning_rate: 0.00001,"
@@ -224,6 +168,26 @@ def test_resolve_model_dir_raises_when_no_model():
             raise AssertionError("模型目录为空时应该报错")
 
 
+def test_cli_training_commands():
+    import runpy
+    from pathlib import Path
+    from unittest.mock import patch
+    from dianping_sentiment import finetune_irony, training_report
+
+    cli = runpy.run_path(os.path.join(ROOT, "scripts", "cli.py"))["main"]
+    with patch.object(training_report, "train_with_report") as report, \
+            patch.object(sys, "argv", ["cli.py", "--config", CONFIG_PATH, "train", "--report"]):
+        cli()
+        report.assert_called_once_with(CONFIG_PATH)
+    with patch.object(finetune_irony, "run") as irony, \
+            patch.object(sys, "argv", ["cli.py", "finetune-irony", "--source-model", "base",
+                                       "--blend-from", "candidate", "--output", "merged"]):
+        cli()
+        irony.assert_called_once_with(config=None, source_model=Path("base"), output=Path("merged"),
+                                      epochs=3, learning_rate=5e-6, blend_from=Path("candidate"),
+                                      blend_alpha=.65)
+
+
 def test_extract_single_validation():
     assert service._extract_single({"text": " 好吃 "}) == "好吃"
     for bad in ({}, {"text": ""}, {"text": "   "}, {"text": 123}, None, "字符串"):
@@ -235,11 +199,10 @@ def test_extract_single_validation():
             raise AssertionError(f"应当拒绝: {bad!r}")
 
 
-def test_extract_batch_accepts_list_and_multiline_string():
-    assert service._extract_batch({"texts": ["a", " b ", ""]}, 10) == ["a", "b"]
-    assert service._extract_batch({"texts": "a\n\nb\n  c  "}, 10) == ["a", "b", "c"]
+def test_extract_batch_requires_array_and_preserves_indices():
+    assert service._extract_batch({"texts": ["a", " b ", ""]}, 10) == ["a", "b", ""]
 
-    for bad in ({}, {"texts": []}, {"texts": "\n\n"}, {"texts": 5}):
+    for bad in ({}, {"texts": []}, {"texts": "好吃\n难吃"}, {"texts": "好吃"}, {"texts": 5}):
         try:
             service._extract_batch(bad, 10)
         except service.ValidationError:
@@ -263,15 +226,53 @@ def test_response_shape_and_summary():
     ]
     result = InferenceResult(items=items, latency_ms=40.0, batch_size=2)
 
-    single = service._single_response(result)
+    from unittest.mock import Mock
+    predictor = Mock()
+    predictor.predict.return_value = InferenceResult(items=items[:1], latency_ms=40, batch_size=1)
+    single = service._analyze(predictor, ["好吃"], single=True)
     assert single["prediction"]["label"] == "正面"
     assert single["latency_ms"] == 40.0
 
-    batch = service._batch_response(result)
+    predictor.predict.return_value = result
+    batch = service._analyze(predictor, ["好吃", "难吃"])
     assert batch["summary"] == {"total": 2, "positive": 1, "negative": 1,
-                                "positive_ratio": 0.5, "negative_ratio": 0.5}
+                                "positive_ratio": 0.5, "negative_ratio": 0.5,
+                                "invalid": 0, "needs_review": 0}
     assert batch["per_item_ms"] == 20.0
     assert [x["index"] for x in batch["items"]] == [0, 1]
+
+
+def test_review_decisions():
+    from unittest.mock import Mock
+    from dianping_sentiment.review import precheck
+    for t in ["今天去了这家店", "我昨天和朋友去了这家餐厅。", "点了一碗面，人均30元。",
+              "你好", "这是一家火锅店", "今天是星期三", "这家店在二楼", "今天吃了火锅", "这家店几点开门？", "这家店上午九点营业"]:
+        assert precheck(t) == "unclear", t
+    for t in ["好", "差", "今天去了这家店，服务真差", "点了一份难吃的面", "吃了拉肚子",
+              "这家店环境一般，不过菜是真好吃", "服务态度真是太好了，好到让我想投诉"]:
+        assert precheck(t) is None, t
+    fake = Mock()
+    fake.info.return_value = dict(model_name="m", model_version="v", max_len=384,
+                                  device="cpu", num_threads=1)
+    client = service.create_app(config_mod.load_config(CONFIG_PATH), fake).test_client()
+    for t in ["12345", "？！...", "😞", "https://example.com", "１２３", "  "]:
+        assert client.post("/api/predict", json={"text": t}).status_code == 400
+    r = client.post("/api/predict", json={"text": "今天去了这家店"}).get_json()["prediction"]
+    assert r["needs_review"] and r["confidence"] is None and r["label_id"] is None
+    fake.predict.assert_not_called()
+    fake.predict.return_value = InferenceResult(items=[
+        Prediction("正面", 1, .59, {"正面": .59, "负面": .41}),
+        Prediction("负面", 0, .98, {"正面": .02, "负面": .98}),
+    ], latency_ms=5, batch_size=2)
+    texts = ["这家店在二楼", "", "还行吧", "123", "难吃", "hello"]
+    r = client.post("/api/predict_batch", json={"texts": texts}).get_json()
+    fake.predict.assert_called_once_with(["还行吧", "难吃"])
+    assert [it["status"] for it in r["items"]] == [
+        "unclear", "invalid", "low_confidence", "invalid", "classified", "unsupported"]
+    assert r["items"][2]["needs_review"] and r["items"][2]["label_id"] is None
+    assert r["items"][4]["index"] == 4 and r["items"][4]["label"] == "负面"
+    assert r["summary"] == dict(total=6, positive=0, negative=1, needs_review=3,
+                                invalid=2, positive_ratio=0, negative_ratio=.1667)
 
 
 def test_http_routes_with_injected_fake_predictor():
@@ -280,7 +281,7 @@ def test_http_routes_with_injected_fake_predictor():
     class FakePredictor:
         def info(self):
             return {"model_dir": "fake", "model_name": "fake", "device": "cpu",
-                    "max_len": 128, "num_threads": 1}
+                    "model_version": "123456abcdef", "max_len": 128, "num_threads": 1}
 
         def predict(self, texts):
             return InferenceResult(
@@ -303,7 +304,13 @@ def test_http_routes_with_injected_fake_predictor():
     assert "select" not in html.lower(), "页面不应提供模型选择控件"
 
     assert c.get("/api/health").status_code == 200
-    assert c.get("/api/meta").get_json()["model_name"] == "fake"
+    assert c.get("/api/meta").get_json() == {
+        "app": service.APP_TITLE, "version": service.__version__,
+        "model": "bert-base-chinese", "model_version": "123456abcdef",
+        "task": "sentiment-classification", "device": "cpu",
+        "labels": {"0": "负面", "1": "正面"},
+        "max_tokens": 128, "max_batch_size": 64, "max_text_length": 4096,
+    }
     assert c.get("/api/nope").status_code == 404
     assert c.get("/nope").status_code == 404, "非 API 的 404 也要能正常渲染页面"
 
@@ -318,13 +325,73 @@ def test_http_routes_with_injected_fake_predictor():
     assert ok.status_code == 200
     assert ok.get_json()["prediction"]["label"] == "正面"
 
-    batch = c.post("/api/predict_batch", json={"texts": "好吃\n难吃"})
+    rejected = c.post("/api/predict_batch", json={"texts": "好吃\n难吃"})
+    assert rejected.status_code == 400 and "数组" in rejected.get_json()["error"]
+    batch = c.post("/api/predict_batch", json={"texts": ["好吃", "难吃"]})
     assert batch.status_code == 200
     assert batch.get_json()["summary"]["positive"] == 2
     assert batch.get_json()["texts"] == ["好吃", "难吃"]
 
 
 # ---------- 训练日志的可读性 ----------
+
+def test_container_log_encoding_on_upgrade_append_and_rotation():
+    import codecs
+    import subprocess
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "api.log"
+        previous = Path(tmp) / "api.log.1"
+        log.write_bytes("加载模型\n".encode())
+        previous.write_bytes("旧记录\n".encode())
+        output = "\x1b[32m服务就绪\x1b[0m\r\n0%\r100% █\n".encode()
+        command = [
+            sys.executable, os.path.join(ROOT, "scripts", "log_container.py"), str(log),
+            sys.executable, "-c", f"import sys; sys.stdout.buffer.write({output!r})",
+        ]
+        for run in (1, 2):
+            result = subprocess.run(command, check=True, capture_output=True)
+            assert result.stdout == output
+            raw = log.read_bytes()
+            assert raw.startswith(codecs.BOM_UTF8) and raw.count(codecs.BOM_UTF8) == 1
+            assert log.read_text(encoding="utf-8-sig") == "加载模型\n" + "服务就绪\n0%\n100% █\n" * run
+        assert previous.read_bytes() == "旧记录\n".encode("utf-8-sig")
+
+        with log.open("ab") as f:
+            f.write(b"x" * (10 * 1024 * 1024))
+        subprocess.run(command, check=True, capture_output=True)
+        for path in (log, previous, Path(tmp) / "api.log.2"):
+            raw = path.read_bytes()
+            assert raw.startswith(codecs.BOM_UTF8) and raw.count(codecs.BOM_UTF8) == 1
+        assert log.read_text(encoding="utf-8-sig") == "服务就绪\n0%\n100% █\n"
+
+
+def test_windows_log_upgrade_preserves_file_permissions():
+    if os.name != "nt":
+        return
+    import runpy
+    import subprocess
+    from pathlib import Path
+
+    upgrade_log = runpy.run_path(os.path.join(ROOT, "scripts", "log_container.py"))["upgrade_log"]
+    with tempfile.TemporaryDirectory() as tmp:
+        # 模拟项目目录继承给读者的权限，以及日志文件自身额外设置的权限。
+        def icacls(*args):
+            subprocess.run(["icacls", *args], check=True, capture_output=True)
+
+        icacls(tmp, "/grant", "*S-1-5-19:(OI)(CI)(R)")
+        log = Path(tmp) / "api.log"
+        log.write_bytes("加载模型\n".encode())
+        icacls(log, "/grant", "*S-1-5-18:(R)")
+
+        acl_file = Path(tmp) / "saved.acl"
+        icacls(log, "/save", acl_file)
+        original_acl = acl_file.read_bytes()
+        upgrade_log(log)
+        icacls(log, "/save", acl_file)
+        assert acl_file.read_bytes() == original_acl, "日志编码迁移改变了 Windows 文件访问权限"
+
 
 def test_flatten_progress_strips_tqdm_control_sequences():
     """console.log 得能用普通编辑器打开——tqdm 的重画控制序列必须压平。
@@ -386,17 +453,33 @@ def test_loaders_refuse_missing_dir_instead_of_downloading():
 
 # ---------- 推理（需要真实模型，没有就跳过） ----------
 
+def test_demo_examples_are_not_training_examples():
+    from pathlib import Path
+    from dianping_sentiment.finetune_irony import supplemental_examples, development_examples
+    from dianping_sentiment.training_report import normalized
+
+    seen = supplemental_examples() + development_examples()
+    for name in ("train.csv", "dev.csv", "test.csv"):
+        path = Path(ROOT, "data", name)
+        if path.is_file():
+            seen.extend(dg.load_items(path))
+    assert set(map(normalized, service.SAMPLES)).isdisjoint(normalized(it["text"]) for it in seen)
+
+
 def _load_predictor_and_sentences():
     try:
-        model_dir = config_mod.latest_model_dir(os.path.join(ROOT, "models"))
+        model_dir = config_mod.resolve_model_dir(config_mod.load_config(CONFIG_PATH))
     except FileNotFoundError:
         return None, None
-    import json
-
     from dianping_sentiment.model import SentimentPredictor
 
-    with open(TEST_SENTENCES, encoding="utf-8") as f:
-        sentences = [it["text"] for it in json.load(f)]
+    if not (model_dir / "config.json").is_file():
+        return None, None
+    if os.path.isfile(TEST_SENTENCES):
+        texts = sorted((it["text"] for it in dg.load_items(TEST_SENTENCES)), key=len)
+        sentences = [texts[round(i * (len(texts) - 1) / 11)] for i in range(12)]
+    else:
+        sentences = ["好吃", "味道不错，服务周到", *service.SAMPLES, "上菜很慢" * 40]
     return SentimentPredictor(model_dir, max_len=128), sentences
 
 
@@ -432,13 +515,13 @@ def test_dynamic_padding_does_not_change_predictions():
 
 
 def test_batch_order_preserved_and_matches_single():
-    """长度排序是内部优化，不能影响返回顺序。"""
+    """批量预测应与逐条预测一致，并保留原顺序。"""
     predictor, sentences = _load_predictor_and_sentences()
     if predictor is None:
         print("    （跳过：models/ 下没有模型，先跑 cli.py train）")
         return
 
-    # 故意把长短句混在一起，最容易暴露排序后没还原的 bug
+    # 故意把长短句混在一起，检查不同长度下的动态补齐
     mixed = [sentences[0], sentences[1], sentences[2], sentences[0][:6], sentences[3]]
     batch = predictor.predict(mixed)
     assert len(batch.items) == len(mixed)
@@ -447,6 +530,23 @@ def test_batch_order_preserved_and_matches_single():
         single = predictor.predict_one(text).items[0]
         assert pred.label == single.label, f"批量与单条结果不一致：{text}"
         assert abs(pred.confidence - single.confidence) < 1e-3, text
+
+
+def test_irony_and_literal_praise_predictions():
+    """Known irony regressions must stay negative without reversing literal praise."""
+    predictor, _ = _load_predictor_and_sentences()
+    if predictor is None:
+        print("    （跳过：models/ 下没有模型，先跑 cli.py train）")
+        return
+    examples = [
+        ("服务态度真是太好了，好到让我想投诉", 0),
+        ("这电影真好看，看得我昏昏欲睡", 0),
+        ("服务态度真是太好了，好到让我想再来", 1),
+        ("这电影真好看，看得我意犹未尽", 1),
+    ]
+    result = predictor.predict([text for text, _ in examples])
+    for (text, expected), prediction in zip(examples, result.items):
+        assert prediction.label_id == expected, f"反讽/正常赞美识别错误：{text} -> {prediction.label}"
 
 
 def test_empty_input_returns_empty_result():
@@ -539,13 +639,6 @@ def test_data_refuses_non_binary_labels_and_empty_data():
         else:
             raise AssertionError(f"应拒绝数据: {items!r}")
     assert dg.validate_items([{"text": "好吃"}], require_labels=False)
-    for num in (0, -1):
-        try:
-            dg.generate("不应创建.json", num, 42)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("不能生成空训练集")
 
 
 def test_http_limits_non_string_batch_and_configured_page():
@@ -553,7 +646,8 @@ def test_http_limits_non_string_batch_and_configured_page():
     from unittest.mock import Mock
 
     fake = Mock()
-    fake.info.return_value = {"model_name": "fake", "device": "cpu", "num_threads": 1, "max_len": 128}
+    fake.info.return_value = {"model_name": "fake", "model_version": "123456abcdef",
+                              "device": "cpu", "num_threads": 1, "max_len": 128}
     cfg = config_mod.load_config(CONFIG_PATH)
     cfg = replace(cfg, serving=replace(cfg.serving, max_batch_size=2,
                                       max_text_length=8, max_content_length=256))
@@ -606,6 +700,105 @@ def test_evaluation_handles_single_class_and_rejects_empty_set():
                 raise AssertionError("空评估集应给出明确错误")
 
 
+def test_evaluation_batches_csv_and_keeps_order():
+    import csv
+    import io
+    import json
+    from contextlib import redirect_stdout
+    from dataclasses import replace
+    from pathlib import Path
+    from unittest.mock import Mock, patch
+    from dianping_sentiment.evaluate import batch_evaluate
+
+    def predict(texts):
+        return InferenceResult(items=[Prediction("正面", 1, .8, {"负面": .2, "正面": .8})
+                                      for _ in texts], latency_ms=1, batch_size=len(texts))
+
+    fake = Mock(device="cpu")
+    fake.predict.side_effect = predict
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "test.csv"
+        texts = ["好吃" + str(i) for i in range(5)]
+        with path.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["sentence", "label", "dataset"])
+            writer.writerows([[t, 1, "dianping"] for t in texts])
+        cfg = config_mod.load_config(CONFIG_PATH)
+        cfg = replace(cfg, data=replace(cfg.data, test_sentences_path=str(path)),
+                      train=replace(cfg.train, batch_size=2))
+        with patch("dianping_sentiment.evaluate.SentimentPredictor", return_value=fake), redirect_stdout(io.StringIO()):
+            batch_evaluate(cfg, Path(tmp))
+        assert [call.args[0] for call in fake.predict.call_args_list] == [texts[:2], texts[2:4], texts[4:]]
+        results = json.loads((Path(tmp) / "eval_results.json").read_text(encoding="utf-8"))
+        assert [r["text"] for r in results] == texts
+        assert [r["label"] for r in results] == [1] * 5
+
+
+def test_synthetic_short_reviews_stay_out_of_validation():
+    from dianping_sentiment.train import split_training_items
+
+    real = [{"text": f"真实评论{i}", "label": i % 2, "dataset": "dianping"} for i in range(20)]
+    synthetic = [{"text": f"人工短评{i}", "label": i % 2, "dataset": "synthetic_short_v1"} for i in range(4)]
+    train, val = split_training_items(real + synthetic, val_ratio=.2, seed=42)
+    assert len(train) == 20 and len(val) == 4
+    assert all(item["dataset"] == "dianping" for item in val)
+    assert all(item in train for item in synthetic)
+    assert {item["text"] for item in train}.isdisjoint(item["text"] for item in val)
+    assert (train, val) == split_training_items(real + synthetic, val_ratio=.2, seed=42)
+
+
+def test_review_csv_preserves_sources_and_explicit_validation():
+    import csv
+    from pathlib import Path
+    from dianping_sentiment.train import split_training_items
+
+    with tempfile.TemporaryDirectory() as tmp:
+        train_path, val_path = Path(tmp)/'train.csv', Path(tmp)/'dev.csv'
+        def write(path, rows):
+            with path.open('w', encoding='utf-8-sig', newline='') as f:
+                writer=csv.writer(f);writer.writerow(['id','review','star']);writer.writerows(rows)
+        write(train_path, [['17','味道不错',1],['authored_short_v2-train-0-001','难吃',0]])
+        write(val_path, [['18','服务很好',1],['authored_short_v2-dev-0-091','餐具没洗干净',0]])
+        items=dg.load_items(train_path)
+        assert items[0]=={'id':'17','text':'味道不错','label':1,'dataset':'origin_real_v1'}
+        assert items[1]['dataset']=='authored_short_v2_train'
+        train,val=split_training_items(items,.2,42,str(val_path))
+        assert train==items and [r['text'] for r in val]==['服务很好','餐具没洗干净']
+        assert val[1]['dataset']=='authored_short_v2_dev'
+        write(val_path, [['19','味道不错',1]])
+        try:split_training_items(items,.2,42,str(val_path))
+        except ValueError:pass
+        else:raise AssertionError('Explicit validation CSV must reject cross-split overlap')
+        write(train_path, [['17','中性',3]])
+        try:dg.load_items(train_path)
+        except ValueError:pass
+        else:raise AssertionError('CSV star must already be binary')
+
+
+def test_fixed_split_survives_relabel_and_rejects_missing_text():
+    import hashlib
+    import json
+    from pathlib import Path
+    from dianping_sentiment.train import split_training_items
+
+    rows = [{"text": f"固定评论{i}", "label": i % 2} for i in range(10)]
+    digest = lambda row: hashlib.sha256(row["text"].encode()).hexdigest()
+    plan = {"train": [digest(r) for r in rows[:8]], "validation": [digest(r) for r in rows[8:]]}
+    with tempfile.TemporaryDirectory() as tmp:
+        manifest = Path(tmp) / "split.json"
+        manifest.write_text(json.dumps(plan), encoding="utf-8")
+        changed = [dict(r, label=1-r["label"]) for r in reversed(rows)]
+        train, val = split_training_items(changed, .2, 73, str(manifest))
+        assert [r["text"] for r in train + val] == [r["text"] for r in rows]
+        assert [r["label"] for r in train + val] == [1-r["label"] for r in rows]
+        try:
+            split_training_items(changed[:-1], .2, 73, str(manifest))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("固定划分必须拒绝缺失文本")
+
+
 def test_training_uses_configured_seed_in_trainer():
     import io
     import torch
@@ -616,16 +809,19 @@ def test_training_uses_configured_seed_in_trainer():
     from dianping_sentiment.train import _train
 
     cfg = config_mod.load_config(CONFIG_PATH)
-    cfg = replace(cfg, train=replace(cfg.train, seed=73))
+    cfg = replace(cfg, data=replace(cfg.data, split_manifest=""), train=replace(cfg.train, seed=73))
     with tempfile.TemporaryDirectory() as tmp, \
-            patch("dianping_sentiment.train.load_data", return_value=(["文本"] * 20, [0, 1] * 10)), \
+            patch("dianping_sentiment.train.load_items", return_value=[{"text": "文本", "label": i % 2} for i in range(20)]), \
             patch("dianping_sentiment.train.load_tokenizer", return_value=Mock()), \
-            patch("dianping_sentiment.train.load_for_training", return_value=Mock()), \
+            patch("dianping_sentiment.train.load_for_training", return_value=torch.nn.Linear(2, 2)), \
             patch("dianping_sentiment.train.Trainer") as trainer, redirect_stdout(io.StringIO()):
         _train(cfg, Path(tmp), torch.device("cpu"))
         args = trainer.call_args.kwargs["args"]
         assert args.seed == 73 and args.data_seed == 73
-        assert args.save_strategy == "no"
+        assert args.save_strategy == "epoch"
+        assert args.save_total_limit == 2 and args.load_best_model_at_end
+        assert args.metric_for_best_model == "f1"
+        assert args.train_sampling_strategy == cfg.train.sampling_strategy
 
 
 def test_run_directory_collision_does_not_overwrite():
@@ -649,11 +845,14 @@ def test_run_directory_collision_does_not_overwrite():
 def test_small_bert_training_and_saved_model_roundtrip():
     """使用随机初始化的小 BERT 跑完整训练/保存/加载，无需下载权重。"""
     import io
+    import json
     import torch
     from contextlib import redirect_stdout
     from dataclasses import replace
     from pathlib import Path
     from transformers import BertConfig, BertModel, BertTokenizer
+    from unittest.mock import patch
+    from safetensors.torch import load_file, save_file
     from dianping_sentiment.model import SentimentPredictor
     from dianping_sentiment.train import _train
 
@@ -670,15 +869,37 @@ def test_small_bert_training_and_saved_model_roundtrip():
             BertModel(BertConfig(vocab_size=len(vocab), hidden_size=16,
                                  num_hidden_layers=1, num_attention_heads=2,
                                  intermediate_size=32, max_position_embeddings=32)).save_pretrained(base)
-            data_path = root / "data.json"
-            dg.generate(data_path, num_per_class=4, seed=42)
+            # 模拟真实本地 BERT 的 LayerNorm.gamma/beta 名称，覆盖最佳检查点恢复。
+            original_state = load_file(str(base / 'model.safetensors'))
+            legacy = {(k.replace('LayerNorm.weight', 'LayerNorm.gamma').replace('LayerNorm.bias', 'LayerNorm.beta')):v.clone()
+                      for k,v in original_state.items()}
+            del original_state
+            save_file(legacy, str(base / 'model.safetensors'), metadata={'format':'pt'})
+            data_path = root / "train.csv"
+            data_path.write_text(
+                "review,star\n好,1\n好吃,1\n服务好,1\n好好吃,1\n差,0\n服务差,0\n差差,0\n服务差差,0\n",
+                encoding="utf-8",
+            )
             cfg = config_mod.load_config(CONFIG_PATH)
-            cfg = replace(cfg, data=replace(cfg.data, processed_path=str(data_path), val_ratio=0.25),
+            cfg = replace(cfg, data=replace(cfg.data, processed_path=str(data_path), val_ratio=0.25, split_manifest=""),
                           model=replace(cfg.model, base_model=str(base), max_len=16),
-                          train=replace(cfg.train, batch_size=2, epochs=1))
-            with redirect_stdout(io.StringIO()):
+                          train=replace(cfg.train, batch_size=2, epochs=2))
+            with redirect_stdout(io.StringIO()), patch('dianping_sentiment.train.compute_metrics',
+                    side_effect=[{'accuracy':.5,'f1':.9},{'accuracy':.5,'f1':.1}]):
                 trainer, saved_tokenizer, _, n_train, n_val = _train(cfg, root / "run", torch.device("cpu"))
             assert (n_train, n_val) == (6, 2)
+            audit = json.loads((root / "run" / "parameter_audit.json").read_text())
+            assert audit["trainable_parameters"] == audit["total_parameters"]
+            assert audit["frozen_parameter_names"] == []
+            assert all(p.requires_grad for p in trainer.model.bert.parameters())
+            from dianping_sentiment.model import load_for_training
+            best_model = load_for_training(trainer.state.best_model_checkpoint, 2, torch.device('cpu'))
+            assert all(torch.equal(value, best_model.state_dict()[name])
+                       for name,value in trainer.model.state_dict().items())
+            # 除分类头之外，encoder 权重也必须实际更新。
+            before = BertModel.from_pretrained(base, local_files_only=True)
+            assert not torch.equal(before.encoder.layer[0].attention.self.query.weight,
+                                   trainer.model.bert.encoder.layer[0].attention.self.query.weight)
             trained = root / "trained"
             trainer.model.save_pretrained(trained)
             saved_tokenizer.save_pretrained(trained)
@@ -689,6 +910,50 @@ def test_small_bert_training_and_saved_model_roundtrip():
                        and abs(sum(pred.probs.values()) - 1) < 1e-5 for pred in result.items)
     finally:
         torch.set_num_threads(previous_threads)
+
+
+def test_mean_pooling_roundtrip_and_padding():
+    import torch
+    from pathlib import Path
+    from transformers import BertConfig, BertTokenizer
+    from dianping_sentiment import ID2LABEL, LABEL2ID
+    from dianping_sentiment.model import SentimentBertClassifier, SentimentPredictor
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tokenizer=BertTokenizer(vocab={t:i for i,t in enumerate(
+            ['[PAD]','[UNK]','[CLS]','[SEP]','[MASK]','好','吃','服','务','差'])})
+        cfg=BertConfig(vocab_size=10,hidden_size=16,num_hidden_layers=1,
+                       num_attention_heads=2,intermediate_size=32,max_position_embeddings=32,
+                       id2label=ID2LABEL,label2id=LABEL2ID)
+        cfg.sentiment_pooling='mean'
+        model=SentimentBertClassifier(cfg).eval()
+        inputs=tokenizer(['好吃','服务差'],padding=True,return_tensors='pt')
+        with torch.inference_mode():
+            expected=model(**inputs).logits.softmax(-1)
+            single=model(**tokenizer(['好吃'],return_tensors='pt')).logits.softmax(-1)
+        assert torch.allclose(expected[0],single[0],atol=1e-6)
+        model.save_pretrained(tmp); tokenizer.save_pretrained(tmp)
+        predictor=SentimentPredictor(Path(tmp),max_len=16,num_threads=1)
+        boundary = predictor.predict(["好"*43, "好吃", "好"*14, "好"*15]).items
+        assert [p.original_token_count for p in boundary] == [45, 4, 16, 17]
+        assert [p.to_dict()["truncated"] for p in boundary] == [True, False, False, True]
+        assert all(p.max_tokens == 16 for p in boundary)
+        assert abs(boundary[0].confidence - boundary[2].confidence) < 1e-6
+        result=predictor.predict(['好吃','服务差'])
+        for i,pred in enumerate(result.items):
+            assert abs(pred.probs['正面']-expected[i,1].item())<1e-6
+        assert predictor.predict([]).items == []
+
+
+def test_summary_selects_same_f1_metric_as_training():
+    import io
+    from contextlib import redirect_stdout
+    from dianping_sentiment.train import _print_summary
+    out=io.StringIO()
+    with redirect_stdout(out):
+        _print_summary([{'epoch':1,'eval_loss':.2,'eval_f1':.6},
+                        {'epoch':2,'eval_loss':.4,'eval_f1':.8}])
+    assert 'epoch 2.0, f1=0.8000' in out.getvalue()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,27 @@
+# 本地开发覆盖配置：
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --no-build api
+# 源码修改自动重载；依赖变更后仍需重新构建镜像。
+services:
+  api:
+    container_name: dianping-api-local
+    # 覆盖基础配置的端口列表，本地开发只绑定回环地址。
+    ports: !override
+      - "127.0.0.1:${DS_PORT:-8000}:8000"
+    environment:
+      DS_DEBUG: "true"
+      PYTHONPATH: /app/src
+    volumes:
+      - ./src:/app/src:ro
+      - ./scripts:/app/scripts:ro
+    command:
+      - python
+      - -m
+      - flask
+      - --app
+      - dianping_sentiment.service:create_app
+      - run
+      - --debug
+      - --no-debugger
+      - --host=0.0.0.0
+      - --port=8000
+      - --extra-files=/app/config.yaml

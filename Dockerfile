@@ -1,11 +1,11 @@
 # 大众点评客户评价情感分析 —— 服务镜像
 #
 # 模型权重不进镜像（400MB 且随训练变化），运行时挂载进来：
-#   docker build -t dianping-sentiment .
-#   docker run --rm -p 8000:8000 -v "$PWD/models:/app/models:ro" dianping-sentiment
+#   docker build -t zcong11140/dianping-sentiment:latest .
+#   docker run --rm -p 8000:8000 -v "$PWD/models:/app/models:ro" zcong11140/dianping-sentiment:latest
 # 想固定模型版本就显式指定：
 #   docker run --rm -p 8000:8000 -v "$PWD/models:/app/models:ro" \
-#     -e DS_MODEL_DIR=/app/models/20260917-192434 dianping-sentiment
+#     -e DS_MODEL_DIR=/app/models/origin384_v4/20261102-140716 zcong11140/dianping-sentiment:latest
 
 FROM python:3.12-slim
 

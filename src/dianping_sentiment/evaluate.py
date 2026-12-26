@@ -1,6 +1,6 @@
 """评估模块：用已保存的模型跑批量测试集或交互式预测。
 
-- 批量模式：读 data/test_sentences.json，计算 accuracy / f1 / 混淆矩阵，打印逐条结果和错例，
+- 批量模式：读配置指定的 CSV / JSON 测试集，计算 accuracy / f1 / 混淆矩阵，打印逐条结果和错例，
   并把结果存成 eval_results.json 放到模型目录下。
 - 交互模式（--interactive）：命令行逐条输入，实时预测。
 
@@ -19,7 +19,7 @@ from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 
 from . import ID2LABEL, POSITIVE_ID
 from .config import Config, load_config, resolve_model_dir
-from .data import validate_items
+from .data import load_items
 from .model import SentimentPredictor
 
 
@@ -28,23 +28,25 @@ def batch_evaluate(cfg: Config, model_dir: Path) -> None:
                                    num_threads=cfg.serving.num_threads)
     print(f"模型: {model_dir} | 设备: {predictor.device}")
 
-    with open(cfg.data.test_sentences_path, encoding="utf-8") as f:
-        items = validate_items(json.load(f), require_labels=False)
+    items = load_items(cfg.data.test_sentences_path, require_labels=False)
 
     print(f"测试集: {len(items)} 条")
-    # 一次性整批推理（和线上批量接口同一条路径），比逐条循环快得多
-    result = predictor.predict([it["text"] for it in items])
-    print(f"推理耗时: 整批 {result.latency_ms:.0f} ms（单条均摊 {result.per_item_ms:.1f} ms）\n")
-
     results = []
-    for it, pred in zip(items, result.items):
-        results.append({
-            "text": it["text"],
-            "label": it.get("label"),
-            "pred_label": pred.label,
-            "pred_label_id": pred.label_id,
-            "confidence": round(pred.confidence, 4),
-        })
+    latency_ms = 0.0
+    # 真实测试集较大，限制每批大小，避免把几千条长评论同时送入 BERT。
+    for start in range(0, len(items), cfg.train.batch_size):
+        batch = items[start:start + cfg.train.batch_size]
+        result = predictor.predict([it["text"] for it in batch])
+        latency_ms += result.latency_ms
+        for it, pred in zip(batch, result.items):
+            results.append({
+                "text": it["text"],
+                "label": it.get("label"),
+                "pred_label": pred.label,
+                "pred_label_id": pred.label_id,
+                "confidence": round(pred.confidence, 4),
+            })
+    print(f"推理耗时: 共 {latency_ms:.0f} ms（单条均摊 {latency_ms / len(items):.1f} ms）\n")
 
     # 逐条打印
     print("逐条结果:")
