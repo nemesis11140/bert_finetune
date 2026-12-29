@@ -54,7 +54,7 @@ $result.items | Format-Table index, label, status, confidence, truncated
   "model": "bert-base-chinese",
   "model_version": "539be8981367",
   "task": "sentiment-classification",
-  "version": "0.3.0"
+  "version": "0.3.1"
 }
 ```
 

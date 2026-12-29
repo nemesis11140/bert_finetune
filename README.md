@@ -8,6 +8,8 @@
 
 ## 页面演示
 
+三个标签页分别保留最近一次分析结果。切换标签页后，筛选条件、排序和当前页码都会保留。刷新或关闭网页会清空结果，请提前导出需要保存的记录。
+
 ### 单条分析
 
 输入「菜品口味不错，分量稍微少了点」，模型判断整体偏正面。下方的概率条同时展示正面（94.1%）和负面（5.9%）的预测概率。
@@ -69,7 +71,7 @@ $result.prediction
 ```json
 {
   "app": "大众点评客户评价情感分析",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "model": "bert-base-chinese",
   "model_version": "539be8981367",
   "task": "sentiment-classification",
@@ -188,6 +190,14 @@ uv run python scripts/cli.py evaluate --model-dir "<本次模型目录>"
 uv run python scripts/cli.py finetune-irony --source-model "<本次模型目录>" --output models/irony_candidate
 uv run python scripts/cli.py finetune-irony --source-model "<本次模型目录>" --blend-from models/irony_candidate --blend-alpha 0.65 --output models/irony_blended
 ```
+
+### 单条推理延迟
+
+启动服务后运行 `python tests/benchmark_single.py --count 40 --idle 10`。脚本串行调用 `/api/predict`，单独记录本轮首条、连续 40 条短评以及空闲 10 秒后的第一条。要测服务启动后的首条，请在服务就绪后直接运行脚本。推理时间取接口返回的 `latency_ms`，HTTP 时间还包括连接、请求处理和响应传输。
+
+CPU 推理默认最多使用 4 个计算线程，优先降低短评延迟。可以通过 `DS_NUM_THREADS` 在目标机器上对比不同线程数。它与处理 HTTP 请求的 `serving.threads` 相互独立。
+
+`serving.warmup` 默认开启。CPU 服务启动时先把权重读入进程内存，再用一条短评预热，减少长时间空闲后重新从挂载盘读取权重的开销。代价是启动时间和加载时的峰值内存增加。内存受限时可设为 `false`，恢复默认的权重加载方式并跳过预热。
 
 ## Docker 部署
 

@@ -35,8 +35,8 @@ serving:
   debug: false         # 开了就用 Flask 自带服务器 + 自动重载，只适合本地开发
   threads: 8           # WSGI 工作线程数；推理是 CPU 密集的，并发上去其实是排队
   model_dir: models/origin384_v4/20261102-140716  # 验证 F1 最佳的第 3 轮
-  num_threads: 0       # torch 线程数，0 = 自动（取 min(8, 逻辑核数)）
-  warmup: true         # 启动时先跑一次空推理，避免第一个请求慢好几倍
+  num_threads: 0       # torch 线程数，0 = 自动（最多 4 线程，优先单条延迟）
+  warmup: true         # CPU 服务先将权重读入内存，并在就绪前用单条短评预热
   max_batch_size: 64   # 单次批量分析的最大条数
   max_text_length: 4096       # 单条文本的字符上限；token 截断仍由 model.max_len 控制
   max_content_length: 1048576 # 请求体字节上限（1 MiB）

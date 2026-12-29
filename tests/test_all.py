@@ -65,6 +65,35 @@ def _fake_config(models_dir="models", serving_model_dir=""):
     )
 
 
+def test_inference_thread_budget():
+    from unittest.mock import patch
+    from dianping_sentiment.model import resolve_num_threads
+
+    for cpus, expected in [(None, 1), (2, 2), (12, 4)]:
+        with patch("os.cpu_count", return_value=cpus):
+            assert resolve_num_threads(0) == expected
+            assert resolve_num_threads(8) == 8
+
+
+def test_service_preloads_and_warms_only_its_own_predictor():
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    cfg = _fake_config(serving_model_dir="fake")
+    for enabled in (True, False):
+        cfg = replace(cfg, serving=replace(cfg.serving, warmup=enabled))
+        with patch.object(service, "SentimentPredictor") as constructor:
+            predictor = constructor.return_value
+            predictor.info.return_value = dict(model_name="test", device="cpu",
+                                               num_threads=4, max_len=128)
+            predictor.warmup.return_value = 12.3
+            service.create_app(cfg)
+            assert constructor.call_args.kwargs["preload_weights"] is enabled
+            assert predictor.warmup.call_count == int(enabled)
+            service.create_app(cfg, predictor)
+            assert predictor.warmup.call_count == int(enabled)
+
+
 def test_config_loads_and_env_overrides_win():
     cfg = config_mod.load_config(CONFIG_PATH)
     assert cfg.serving.port == 8000
@@ -933,7 +962,8 @@ def test_mean_pooling_roundtrip_and_padding():
             single=model(**tokenizer(['好吃'],return_tensors='pt')).logits.softmax(-1)
         assert torch.allclose(expected[0],single[0],atol=1e-6)
         model.save_pretrained(tmp); tokenizer.save_pretrained(tmp)
-        predictor=SentimentPredictor(Path(tmp),max_len=16,num_threads=1)
+        predictor=SentimentPredictor(Path(tmp),max_len=16,num_threads=1,preload_weights=True)
+        assert predictor.warmup() > 0
         boundary = predictor.predict(["好"*43, "好吃", "好"*14, "好"*15]).items
         assert [p.original_token_count for p in boundary] == [45, 4, 16, 17]
         assert [p.to_dict()["truncated"] for p in boundary] == [True, False, False, True]

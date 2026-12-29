@@ -18,10 +18,9 @@ from transformers.modeling_outputs import SequenceClassifierOutput
 from . import ID2LABEL, LABEL2ID
 from .data import clean_text
 
-# 实测（12 逻辑核，单条 22 token）：1 线程 72ms / 2 线程 47ms / 4 线程 43ms / 8 线程 36ms。
-# 8 线程往后收益很小（内存带宽瓶颈），所以自动档取 min(8, 核数)，
-# 避免在核多的机器上一次推理就抢满整机 CPU。
-_MAX_AUTO_THREADS = 8
+# 短评单条推理的矩阵较小，过多线程的同步成本可能超过并行收益。
+# 自动档优先降低单条延迟，吞吐优先的部署可显式指定 DS_NUM_THREADS。
+_MAX_AUTO_THREADS = 4
 
 
 def get_device() -> torch.device:
@@ -195,12 +194,13 @@ def run_inference(model, tokenizer, texts: list[str], device: torch.device,
 class SentimentPredictor:
     """加载一个微调好的模型，提供单条 / 批量推理。
 
-    构造后模型常驻内存，``predict`` 系列方法不碰磁盘、不加锁，可被多个请求线程复用
-    （PyTorch 前向是只读的）。
+    在线 CPU 服务可预加载权重，避免空闲后重新从挂载目录按页读取。
+    离线任务默认沿用 Transformers 的加载策略。
     """
 
     def __init__(self, model_dir: str | Path, max_len: int = 128,
-                 num_threads: int = 0, device: torch.device | None = None) -> None:
+                 num_threads: int = 0, device: torch.device | None = None, *,
+                 preload_weights: bool = False) -> None:
         self.model_dir = Path(model_dir)
         if not (self.model_dir / "config.json").exists():
             raise FileNotFoundError(f"{self.model_dir} 下没有 config.json，不是有效的模型目录")
@@ -215,7 +215,9 @@ class SentimentPredictor:
 
         self.tokenizer = load_tokenizer(self.model_dir)
         self.model = SentimentBertClassifier.from_pretrained(
-            str(self.model_dir), config=model_config, local_files_only=True)
+            str(self.model_dir), config=model_config, local_files_only=True,
+            disable_mmap=True if preload_weights and self.device.type == "cpu" else None,
+        )
         self.model.to(self.device)
         self.model.eval()
 
@@ -228,9 +230,9 @@ class SentimentPredictor:
         return self.predict([text])
 
     def warmup(self) -> float:
-        """空跑一次，把首次前向的冷启动开销挪到服务启动阶段。"""
+        """按实际单条短评的长度预热分词和前向计算。"""
         t0 = time.perf_counter()
-        self.predict(["预热"])
+        self.predict_one("这家店上菜很快，菜品新鲜，服务也很周到。")
         return (time.perf_counter() - t0) * 1000
 
     def info(self) -> dict:

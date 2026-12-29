@@ -133,17 +133,20 @@ def create_app(config: Config | None = None, predictor: SentimentPredictor | Non
         return {"max_batch_size": cfg.serving.max_batch_size,
                 "max_text_length": cfg.serving.max_text_length}
 
+    should_warmup = predictor is None and cfg.serving.warmup
     if predictor is None:
         model_dir = resolve_model_dir(cfg)
         logger.info("加载模型: %s", model_dir)
-        predictor = SentimentPredictor(model_dir, max_len=cfg.model.max_len,
-                                       num_threads=cfg.serving.num_threads)
-        if cfg.serving.warmup:
-            logger.info("预热完成，耗时 %.1f ms", predictor.warmup())
+        predictor = SentimentPredictor(
+            model_dir, max_len=cfg.model.max_len, num_threads=cfg.serving.num_threads,
+            preload_weights=should_warmup,
+        )
 
+    info = predictor.info()
+    if should_warmup:
+        logger.info("预热完成，耗时 %.1f ms", predictor.warmup())
     app.extensions["predictor"] = predictor
     app.extensions["started_at"] = time.time()
-    info = predictor.info()
     logger.info("服务就绪 | 模型=%s | 设备=%s | 线程=%s | max_len=%s",
                 info["model_name"], info["device"], info["num_threads"], info["max_len"])
 

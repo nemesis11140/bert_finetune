@@ -53,6 +53,12 @@ async function withLoading(btn, loadingText, fn) {
   }
 }
 
+function clearResult() {
+  const box = $("#result");
+  box.hidden = true;
+  box.replaceChildren();
+}
+
 function showError(message) {
   const box = $("#result");
   box.hidden = false;
@@ -285,7 +291,7 @@ function bindCsv() {
     file = null;
     run.disabled = true;
     progress.hidden = true;
-    $("#result").hidden = true;
+    clearResult();
     if (!source) return setHint(status, "请选择 CSV 文件");
     input.disabled = true;
     setHint(status, "正在读取文件…");
@@ -304,7 +310,7 @@ function bindCsv() {
   });
   run.addEventListener("click", () => withLoading(run, "分析中…", async () => {
     input.disabled = true;
-    $("#result").hidden = true;
+    clearResult();
     progress.max = file.texts.length;
     progress.hidden = false;
     const update = count => {
@@ -327,13 +333,18 @@ function bindCsv() {
 /* ---------- 事件绑定 ---------- */
 
 function bindTabs() {
-  document.querySelectorAll(".tab").forEach((tab) => {
+  const tabs = document.querySelectorAll(".tab");
+  const initialResult = $("#result");
+  tabs.forEach((tab) => {
+    // 每个页签保留自己的结果节点和事件。只挂载当前节点，避免表格控件 ID 冲突。
+    const result = tab.classList.contains("is-active") ? initialResult : initialResult.cloneNode(false);
     tab.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("is-active", t === tab));
+      if (tab.classList.contains("is-active")) return;
+      tabs.forEach((t) => t.classList.toggle("is-active", t === tab));
       document.querySelectorAll(".panel").forEach((p) => {
         p.classList.toggle("is-active", p.id === `panel-${tab.dataset.tab}`);
       });
-      $("#result").hidden = true;
+      $("#result").replaceWith(result);
     });
   });
 }
@@ -342,10 +353,10 @@ function bindSingle() {
   const input = $("#input-single");
   const hint = $("#hint-single");
 
-  input.addEventListener("input", () => { $("#result").hidden = true; });
+  input.addEventListener("input", clearResult);
   document.querySelectorAll(".chip").forEach((chip) => {
     chip.addEventListener("click", () => {
-      $("#result").hidden = true;
+      clearResult();
       input.value = chip.dataset.sample;
       input.focus();
       setHint(hint, "");
@@ -385,13 +396,13 @@ function bindBatch() {
   };
   input.addEventListener("input", () => {
     refresh();
-    $("#result").hidden = true;
+    clearResult();
   });
 
   $("#btn-clear").addEventListener("click", () => {
     input.value = "";
     refresh();
-    $("#result").hidden = true;
+    clearResult();
   });
 
   $("#btn-batch").addEventListener("click", () => {
@@ -402,7 +413,7 @@ function bindBatch() {
     setHint(hint, `已输入 ${lines.length} 条`);
     withLoading($("#btn-batch"), "分析中…", async () => {
       input.disabled = $("#btn-clear").disabled = true;
-      $("#result").hidden = true;
+      clearResult();
       try {
         renderBatch(await postJSON("/api/predict_batch", { texts: lines }));
       } catch (err) {

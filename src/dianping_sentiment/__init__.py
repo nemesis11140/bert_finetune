@@ -11,7 +11,7 @@
 - ``service``   Flask 服务：REST API + 页面
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 # 标签映射：训练、评估、服务三处共用，避免同一个映射散落多份对不上
 ID2LABEL: dict[int, str] = {0: "负面", 1: "正面"}
