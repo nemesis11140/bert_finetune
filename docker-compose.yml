@@ -11,6 +11,11 @@
 #
 # 固定模型版本（不写就遵循 config.yaml；两处均为空时选最新目录）：
 #   DS_MODEL_DIR=/app/models/origin384_v4/20261102-140716 docker compose up -d
+#
+# 训练 / 评估（profile 里的服务，不会跟着 up 一起起）：
+#   docker compose run --rm train               # 训练
+#   docker compose run --rm train evaluate      # 评估
+#   产物落在宿主机；切换已加载的模型需要重建 API 容器，不需要重建镜像。
 
 services:
   api:
@@ -43,3 +48,23 @@ services:
         max-size: "10m"
         max-file: "3"
     # 健康检查沿用 Dockerfile 里的 HEALTHCHECK（打 /api/health，不触发推理）
+
+  train:
+    profiles: ["train"]
+    build: .
+    image: ${DS_IMAGE:-zcong11140/dianping-sentiment:latest}
+    # Linux 上可设为宿主用户 UID/GID，避免训练产物归 root 所有。
+    user: "${DS_TRAIN_UID:-0}:${DS_TRAIN_GID:-0}"
+    entrypoint: ["python", "scripts/cli.py"]
+    command: ["train"]
+    healthcheck:
+      disable: true
+    environment:
+      DS_MODEL_DIR: ${DS_MODEL_DIR:-}
+      DS_NUM_THREADS: ${DS_NUM_THREADS:-0}
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./bert-base-chinese:/app/bert-base-chinese:ro  # 预训练权重，只读
+      - ./data:/app/data                              # 当前数据、固定划分及准备输入
+      - ./runs:/app/runs                              # 训练存档
+      - ./models:/app/models                          # 产出模型，服务直接读得到

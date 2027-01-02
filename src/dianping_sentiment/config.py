@@ -1,11 +1,15 @@
-"""加载推理配置，环境变量优先于 config.yaml。"""
+"""配置：读根目录的 config.yaml，解析成带类型校验的 dataclass。
+
+训练和服务共用一份配置文件，服务段（``serving``）可以整个省略走默认值，
+也可以用环境变量覆盖——容器部署时换个 ``DS_MODEL_DIR`` 就能切模型，不用重建镜像。
+"""
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
-from typing import get_type_hints
 
 import yaml
 
@@ -17,10 +21,36 @@ DEFAULT_CONFIG = PROJECT_ROOT / "config.yaml"
 
 
 @dataclass(frozen=True)
+class DataConfig:
+    processed_path: str
+    test_sentences_path: str
+    val_ratio: float
+    seed: int
+    split_manifest: str = ""
+
+
+@dataclass(frozen=True)
 class ModelConfig:
     base_model: str
     num_labels: int
     max_len: int
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    batch_size: int
+    epochs: int
+    learning_rate: float
+    weight_decay: float
+    logging_steps: int
+    seed: int
+    sampling_strategy: str = "random"
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    runs_dir: str
+    models_dir: str
 
 
 @dataclass(frozen=True)
@@ -30,7 +60,6 @@ class ServingConfig:
     debug: bool = False
     threads: int = 8        # WSGI 工作线程数
     model_dir: str = ""     # 留空 = 取 models_dir 下最新
-    models_dir: str = "models"
     num_threads: int = 0    # torch 线程数，0 = 自动
     warmup: bool = True
     max_batch_size: int = 64
@@ -41,8 +70,23 @@ class ServingConfig:
 
 @dataclass(frozen=True)
 class Config:
+    data: DataConfig
     model: ModelConfig
+    train: TrainConfig
+    run: RunConfig
     serving: ServingConfig
+
+
+def _check_types(section: str, obj: object, expected: dict[str, type]) -> None:
+    """校验字段类型，防止 YAML 把数值解析成字符串（如把 2e-5 当成字符串）。"""
+    for field, typ in expected.items():
+        value = getattr(obj, field)
+        if type(value) is not typ:
+            raise ValueError(
+                f"config.yaml 的 [{section}.{field}] 类型不对：期望 {typ.__name__}，"
+                f"实际是 {type(value).__name__}（值: {value!r}）。"
+                f"注意 YAML 里科学计数法要写 0.00002 或 2.0e-5，不要写 2e-5。"
+            )
 
 
 def _bool_env(value: str) -> bool:
@@ -77,50 +121,61 @@ def load_config(path: str | Path | None = None) -> Config:
     with open(path, encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
 
-    if not isinstance(raw, dict) or "model" not in raw:
-        raise ValueError(f"{path} 缺少必需的配置段: model")
-    unknown = set(raw) - {"model", "serving", "data", "train", "run"}
-    if unknown:
-        raise ValueError(f"config.yaml 里有不认识的配置段: {sorted(unknown)}")
+    try:
+        # 已发布的旧镜像挂载配置和历史训练快照可能仍含模板生成参数。
+        data_options = dict(raw["data"])
+        data_options.pop("num_per_class", None)
+        data = DataConfig(**data_options)
+        model = ModelConfig(**raw["model"])
+        train = TrainConfig(**raw["train"])
+        run = RunConfig(**raw["run"])
+    except KeyError as exc:
+        raise ValueError(f"{path} 缺少必需的配置段: {exc}") from None
 
-    serving_raw = raw.get("serving")
-    if serving_raw is None:
-        serving_raw = {}
-    if not isinstance(serving_raw, dict) or not isinstance(raw["model"], dict):
-        raise ValueError("model 和 serving 配置段必须为映射")
-    # 兼容旧版挂载配置，只沿用其中的模型查找路径。
-    legacy_run = raw.get("run")
-    if isinstance(legacy_run, dict) and "models_dir" in legacy_run:
-        serving_raw.setdefault("models_dir", legacy_run["models_dir"])
-
+    # serving 整段可省略，缺的项走默认值
+    serving_raw = raw.get("serving") or {}
     unknown = set(serving_raw) - {f.name for f in fields(ServingConfig)}
     if unknown:
         raise ValueError(f"config.yaml 的 [serving] 里有不认识的配置项: {sorted(unknown)}")
-    try:
-        model = ModelConfig(**raw["model"])
-    except TypeError as exc:
-        raise ValueError(f"model 配置不完整或包含未知字段: {exc}") from None
     serving = _apply_env(ServingConfig(**serving_raw))
 
-    for section, options in (("model", model), ("serving", serving)):
-        expected = get_type_hints(type(options))
-        for field in fields(options):
-            value = getattr(options, field.name)
-            if type(value) is not expected[field.name]:
-                raise ValueError(f"config.yaml 的 [{section}.{field.name}] 类型不对: {value!r}")
+    _check_types("data", data, {"val_ratio": float, "seed": int, "split_manifest": str})
+    _check_types("model", model, {"num_labels": int, "max_len": int})
+    _check_types("train", train, {
+        "batch_size": int, "epochs": int, "learning_rate": float,
+        "weight_decay": float, "logging_steps": int, "seed": int, "sampling_strategy": str,
+    })
+    if train.sampling_strategy not in ("random", "group_by_length"):
+        raise ValueError("[train.sampling_strategy] 只支持 random 或 group_by_length")
     if model.num_labels != len(ID2LABEL):
         raise ValueError(f"[model.num_labels] 只支持 {len(ID2LABEL)}，当前 {model.num_labels}")
-    for name in ("threads", "max_batch_size", "max_text_length", "max_content_length"):
-        if getattr(serving, name) <= 0:
-            raise ValueError(f"[serving.{name}] 必须大于 0")
+
+    _check_types("serving", serving, {
+        "host": str, "port": int, "debug": bool, "threads": int,
+        "model_dir": str, "num_threads": int, "warmup": bool,
+        "max_batch_size": int, "max_text_length": int,
+        "max_content_length": int, "log_level": str,
+    })
+    for section, obj, names in (
+        ("train", train, ("batch_size", "epochs", "logging_steps", "learning_rate")),
+        ("serving", serving, ("threads", "max_batch_size", "max_text_length", "max_content_length")),
+    ):
+        for name in names:
+            value = getattr(obj, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"[{section}.{name}] 必须大于 0 且是有限数值")
+    if not 0 < data.val_ratio < 1:
+        raise ValueError("[data.val_ratio] 必须在 0 和 1 之间")
     if not 2 <= model.max_len <= 512:
         raise ValueError("[model.max_len] 必须在 2 到 512 之间（BERT token 数）")
+    if not math.isfinite(train.weight_decay) or train.weight_decay < 0:
+        raise ValueError("[train.weight_decay] 必须是非负有限数值")
     if not 1 <= serving.port <= 65535 or serving.num_threads < 0:
         raise ValueError("serving.port 必须在 1 到 65535 之间，num_threads 必须非负")
     if serving.log_level.upper() not in logging.getLevelNamesMapping():
         raise ValueError(f"[serving.log_level] 不合法: {serving.log_level}")
 
-    return Config(model=model, serving=serving)
+    return Config(data=data, model=model, train=train, run=run, serving=serving)
 
 
 def latest_model_dir(models_dir: str | Path) -> Path:
@@ -134,15 +189,19 @@ def latest_model_dir(models_dir: str | Path) -> Path:
     if not candidates:
         raise FileNotFoundError(
             f"{models_root} 下没有可用模型（需要含 config.json 的目录）。"
-            "请用 DS_MODEL_DIR 指定模型目录。"
+            f"请先训练（uv run python scripts/cli.py train），"
+            f"或用 DS_MODEL_DIR 指定模型目录。"
         )
     return candidates[-1]
 
 
 def resolve_model_dir(cfg: Config, root: str | Path = PROJECT_ROOT) -> Path:
-    """优先使用指定的版本，未指定时在模型根目录中查找最新版本。"""
+    """算出服务要加载的模型目录：配置里写死了就用写死的，否则取最新的。
+
+    上线时建议把 ``serving.model_dir`` 写死，避免多训了一版模型被悄悄切走。
+    """
     root = Path(root)
     if cfg.serving.model_dir:
         path = Path(cfg.serving.model_dir)
         return path if path.is_absolute() else root / path
-    return latest_model_dir(root / cfg.serving.models_dir)
+    return latest_model_dir(root / cfg.run.models_dir)

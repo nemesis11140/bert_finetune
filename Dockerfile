@@ -30,6 +30,7 @@ COPY config.yaml ./
 COPY README.md ./
 COPY src/ ./src/
 COPY scripts/ ./scripts/
+COPY tests/ ./tests/
 RUN uv sync --frozen
 
 # 推理以非 root 身份运行；模型和配置以只读卷挂载。
