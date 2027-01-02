@@ -129,5 +129,3 @@
 | 合计 | AI 编写短评 | 360 | 6.44 | 6.0 | 360 | 360 | 8.44 |
 
 </details>
-
-[查看图表统计脚本](../scripts/report_review_lengths.py)

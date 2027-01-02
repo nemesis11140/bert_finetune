@@ -1,6 +1,5 @@
 """模型加载与推理。
 
-离线评估、训练抽查和在线服务共用 BERT 推理逻辑。
 批内按原顺序动态补齐，服务层单独处理输入校验和待复核状态。
 """
 from __future__ import annotations
@@ -35,19 +34,9 @@ def resolve_num_threads(num_threads: int = 0) -> int:
 
 
 def _require_local_dir(path: str | Path, what: str) -> str:
-    """确认路径是个真实存在的目录，挡住 transformers 的静默联网下载。
-
-    给 ``from_pretrained`` 传一个不存在的路径它不报错，而是把这串字符当成
-    HuggingFace 上的 repo id 去下载——下到全局缓存 ``~/.cache/huggingface``，
-    不是当前目录。本地目录一改名或删掉，就会变成"没人让它下、它自己下了整仓 1.6G"。
-    所以在调用前先卡一道。
-    """
+    """加载前检查本地路径，避免将缺失的模型目录当作远程仓库。"""
     if not Path(path).is_dir():
-        raise FileNotFoundError(
-            f"找不到{what}: {path}\n"
-            f"预训练权重见 README「准备预训练模型」；"
-            f"训练好的模型请确认目录存在（或用 --model-dir / DS_MODEL_DIR 指定）。"
-        )
+        raise FileNotFoundError(f"找不到{what}: {path}，请检查 serving.model_dir 或 DS_MODEL_DIR")
     return str(path)
 
 
@@ -72,39 +61,21 @@ def validate_classifier_config(config: BertConfig, max_len: int) -> None:
 
 
 class SentimentBertClassifier(BertForSequenceClassification):
-    """兼容原 BERT 分类器，额外支持冻结特征实验的掩码均值池化。"""
+    """按权重配置支持 BERT 默认池化或掩码均值池化。"""
 
-    def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, labels=None, **kwargs):
+    def forward(self, input_ids=None, attention_mask=None, token_type_ids=None, **kwargs):
         if getattr(self.config, "sentiment_pooling", "pooler") == "pooler":
             return super().forward(input_ids=input_ids, attention_mask=attention_mask,
-                                   token_type_ids=token_type_ids, labels=labels, **kwargs)
+                                   token_type_ids=token_type_ids, **kwargs)
         kwargs.pop("return_dict", None)
-        kwargs.pop("num_items_in_batch", None)
         output = self.bert(input_ids=input_ids, attention_mask=attention_mask,
                            token_type_ids=token_type_ids, return_dict=True, **kwargs)
         mask = (attention_mask.unsqueeze(-1) if attention_mask is not None
                 else torch.ones_like(output.last_hidden_state[:, :, :1]))
         pooled = (output.last_hidden_state * mask).sum(1) / mask.sum(1).clamp_min(1)
         logits = self.classifier(self.dropout(pooled))
-        loss = torch.nn.functional.cross_entropy(logits, labels) if labels is not None else None
-        return SequenceClassifierOutput(loss=loss, logits=logits,
+        return SequenceClassifierOutput(logits=logits,
                                         hidden_states=output.hidden_states, attentions=output.attentions)
-
-
-def load_for_training(base_model: str, num_labels: int, device: torch.device):
-    """从预训练权重造一个待微调的模型（分类头随机初始化）。
-
-    把 id2label/label2id 写进 config，训练产物保存后自带标签语义。
-    """
-    model = SentimentBertClassifier.from_pretrained(
-        _require_local_dir(base_model, "预训练权重目录"),
-        local_files_only=True, num_labels=num_labels,
-        id2label=ID2LABEL, label2id=LABEL2ID,
-        problem_type="single_label_classification",
-    ).to(device)
-    # 主训练路线始终全参数微调：包括 embedding、全部 encoder 层、pooler 和分类头。
-    model.requires_grad_(True)
-    return model
 
 
 @dataclass(frozen=True)
@@ -151,11 +122,7 @@ class InferenceResult:
 @torch.inference_mode()
 def run_inference(model, tokenizer, texts: list[str], device: torch.device,
                   max_len: int = 128) -> InferenceResult:
-    """对任意已加载的模型做一次批量推理。
-
-    抽成独立函数是为了让"训练结束后拿内存里的模型抽查几句"也走这条路径
-    （``train.py`` 就是这么用的），不用再维护一份只用于抽查的推理实现。
-    """
+    """按输入顺序进行批量推理，同时记录截断前的 token 数。"""
     texts = [clean_text(t) for t in texts]
     if not texts:
         return InferenceResult(items=[], latency_ms=0.0, batch_size=0)
@@ -195,7 +162,6 @@ class SentimentPredictor:
     """加载一个微调好的模型，提供单条 / 批量推理。
 
     在线 CPU 服务可预加载权重，避免空闲后重新从挂载目录按页读取。
-    离线任务默认沿用 Transformers 的加载策略。
     """
 
     def __init__(self, model_dir: str | Path, max_len: int = 128,

@@ -124,8 +124,7 @@ $result.prediction
 
 | 用途 | 技术 |
 |---|---|
-| 模型微调与推理 | Python 3.12、PyTorch（CPU）、Hugging Face Transformers |
-| 评估与训练曲线 | scikit-learn、Matplotlib |
+| 模型推理 | Python 3.12、PyTorch（CPU）、Hugging Face Transformers |
 | Web 页面与 API | HTML、CSS、原生 JavaScript、Flask，默认由 Waitress 提供 HTTP 服务 |
 | 环境与部署 | uv 管理依赖，Docker 构建镜像，Docker Compose 配置服务和模型挂载 |
 
@@ -135,25 +134,21 @@ $result.prediction
 bert_finetune/
 ├── src/dianping_sentiment/        # 核心 Python 包
 │   ├── config.py                  # 读取配置和环境变量
-│   ├── data.py                    # 评论读取与清洗
-│   ├── train.py                   # 模型微调与导出
-│   ├── training_report.py         # 按来源分组评估与报告
-│   ├── finetune_irony.py          # 反讽增量微调与权重融合
-│   ├── evaluate.py                # 模型评估
+│   ├── data.py                    # 推理前的评论清洗
+│   ├── review.py                  # 输入校验与待复核规则
 │   ├── model.py                   # 模型加载与预测
 │   ├── service.py                 # Flask 页面和 API 路由
 │   ├── templates/                 # HTML 模板
 │   └── static/                    # JavaScript 和 CSS
-├── scripts/                       # 训练、评估和部署辅助脚本
-│   └── cli.py                     # train、finetune-irony、evaluate、serve 统一入口
+├── scripts/
+│   ├── cli.py                     # 启动推理服务
+│   └── log_container.py           # 容器日志记录与轮转
 ├── tests/                         # 自动化测试
 ├── docs/                          # API 文档、训练报告、训练曲线和演示截图
-├── data/                          # 数据报告、分布图和本地训练、验证、测试集
-├── bert-base-chinese/             # 本地准备的预训练模型与分词器
-├── models/                        # 训练导出或从已有环境复制的分类模型
-├── runs/                          # 训练生成的配置快照、检查点和指标
+├── data/                          # 数据分析报告和分布图
+├── models/                        # 本地分类模型与分词器
 ├── logs/                          # 容器服务日志
-├── config.yaml                    # 训练参数、模型路径与服务设置
+├── config.yaml                    # 模型路径与服务设置
 ├── pyproject.toml                 # 项目元数据与依赖声明
 ├── uv.lock                        # 依赖版本锁定文件
 ├── Dockerfile                     # 镜像构建
@@ -178,7 +173,7 @@ CPU 推理默认最多使用 4 个计算线程，优先降低短评延迟。可�
 
 ## Docker 部署
 
-从旧版升级到 0.3.0 时，请同步更新 `docker-compose.yml` 和 `config.yaml`，核对实际挂载的模型路径、输入上限和日志目录。旧版批量客户端需将 `texts` 改为字符串数组。
+部署时请使用同一版本的镜像、`docker-compose.yml` 和 `config.yaml`。当前服务可读取旧版配置。旧版镜像依赖完整的训练配置，升级时请先更新镜像，再切换到精简配置。
 
 推理容器只读挂载宿主机的 `models/` 和 `config.yaml`。先按快速开始准备分类模型。使用原生 Linux 文件权限时，首次启动前在项目根目录运行 `sudo install -d -m 0750 -o 10001 -g 10001 logs`，让服务用户能够写入日志。
 

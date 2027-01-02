@@ -1,31 +1,8 @@
-# ==================== 项目配置 ====================
-# 训练和服务共用这一份。训练时会把内容记入 run 的 manifest.json，
-# 并把副本存进模型目录，任何模型都能回溯到它是用什么配置训出来的。
-
-data:
-  processed_path: data/train.csv  # 训练集
-  test_sentences_path: data/test.csv  # 500 条真实评论 + 60 条编写短评
-  val_ratio: 0.20014295925661185                   # 560 / (2238 + 560)
-  seed: 42                                        # 数据切分的随机种子
-  split_manifest: data/dev.csv  # 独立验证CSV，直接固定样本归属
-
+# 分类模型与推理服务
 model:
-  base_model: bert-base-chinese   # 预训练权重（本地目录，需自行下载）
-  num_labels: 2                   # 固定二分类：0=负面，1=正面；不支持中性/多标签
-  max_len: 384                    # 清洗后最长 320 token；按 batch 动态补齐
-
-train:
-  batch_size: 8
-  epochs: 3                                      # demo 先训练 3 轮
-  learning_rate: 0.00002   # 注意：YAML 里不要写 2e-5（会被解析成字符串）
-  weight_decay: 0.01
-  logging_steps: 10
-  seed: 42
-  sampling_strategy: group_by_length  # 随机分组相近长度，减少 padding；所有 BERT 参数仍参与训练
-
-run:
-  runs_dir: runs/origin384_v4      # 当前训练路线的运行存档
-  models_dir: models/origin384_v4  # 正式产出的模型，按 run 名分目录
+  base_model: bert-base-chinese   # /api/meta 展示的基础模型名称
+  num_labels: 2                   # 0=负面，1=正面
+  max_len: 384                    # token 上限，按批次动态补齐
 
 # 服务参数，可以用环境变量覆盖（容器部署不用重建镜像）：
 #   DS_HOST / DS_PORT / DS_DEBUG / DS_MODEL_DIR / DS_NUM_THREADS / DS_LOG_LEVEL
@@ -34,7 +11,8 @@ serving:
   port: 8000
   debug: false         # 开了就用 Flask 自带服务器 + 自动重载，只适合本地开发
   threads: 8           # WSGI 工作线程数；推理是 CPU 密集的，并发上去其实是排队
-  model_dir: models/origin384_v4/20261102-140716  # 验证 F1 最佳的第 3 轮
+  model_dir: models/origin384_v4/20261102-140716
+  models_dir: models/origin384_v4  # 仅 model_dir 留空时从此目录选择最新版本
   num_threads: 0       # torch 线程数，0 = 自动（最多 4 线程，优先单条延迟）
   warmup: true         # CPU 服务先将权重读入内存，并在就绪前用单条短评预热
   max_batch_size: 64   # 单次批量分析的最大条数

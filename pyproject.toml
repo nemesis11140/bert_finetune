@@ -1,16 +1,13 @@
 [project]
 name = "dianping-sentiment"
 version = "0.3.1"
-description = "大众点评客户评价情感分析（中文评价正负面判别：BERT 微调 + REST API + Web 页面）"
+description = "大众点评客户评价情感分析（中文 BERT 推理服务、REST API 和 Web 页面）"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "torch>=2.5,<2.9",
     "torchvision>=0.23,<0.24",  # 与 torch 2.8.0+cpu 配套；transformers 的 zoedepth 模块无守卫导入它，缺了会报 ModuleNotFoundError
     "transformers>=5.16.1",
-    "scikit-learn>=1.6",
-    "accelerate>=1.14.0",
-    "matplotlib>=3.11.1",
     "pyyaml>=6.0",
     "flask>=3.1",
     "waitress>=3.0",  # 生产用 WSGI 服务器（纯 Python，Windows 可用；gunicorn 不支持 Windows）
