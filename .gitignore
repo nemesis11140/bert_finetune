@@ -11,9 +11,8 @@ wheels/
 .env
 .env.*
 
-# 本地真实评论集；公开示例单独维护
+# 本地评论数据
 /data/*.csv
-!/data/example.csv
 
 # 每次训练的完整存档 + 正式产出的模型（体积大、可复现）
 runs/

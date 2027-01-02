@@ -1,10 +1,8 @@
 # 大众点评评论情感分析
 
-本项目面向大众点评用户评论做情感二分类，判断每条评论表达的是正面还是负面态度。基础微调使用 1,998 条真实大众点评评论和 240 条 AI 编写的短评，在 `bert-base-chinese` 上训练分类模型，随后用反讽等补充样例进一步微调。
+本项目通过 Web 页面和 REST API 分析大众点评评论的情感倾向，支持单条预测、批量筛选和 CSV 导入导出。应用使用微调后的中文 BERT 模型在 CPU 上推理，给出正面或负面判断，并标记无效输入和需要复核的评论。
 
-微调后的模型通过 Web 页面和 REST API 提供 CPU 推理服务。支持单条分析、批量筛选和 CSV 导入导出。
-
-[快速开始](#快速开始) · [示例 CSV](data/example.csv) · [REST API 文档](docs/api.md) · [模型效果与取舍](#模型效果与取舍) · [Docker 部署](#docker-部署)
+[快速开始](#快速开始) · [CSV 演示](#csv-导入与导出) · [REST API 文档](docs/api.md) · [数据分析](data/README.md) · [模型效果与取舍](#模型效果与取舍) · [Docker 部署](#docker-部署)
 
 ## 页面演示
 
@@ -24,7 +22,7 @@
 
 ### CSV 导入与导出
 
-导入 [示例 CSV](data/example.csv) 后，点击负面评价高频词「服务态度」，即可从 8 条评论中筛出第 3 条和第 7 条。点击「导出筛选结果 CSV」可单独保存这两条负评及其分析结果。
+在「CSV 文件」页点击「下载示例模板」，导入下载的 `评论模板.csv` 并开始分析。点击负面评价高频词「服务态度」，即可从 8 条评论中筛出第 3 条和第 7 条。点击「导出筛选结果 CSV」可单独保存这两条负评及其分析结果。
 
 ![CSV 文件分析完成，点击服务态度后匹配两条负面评价，可导出筛选结果](docs/screenshot-csv.png)
 
@@ -32,7 +30,7 @@
 
 在项目根目录操作。运行本地服务需要 uv、Python 3.12 和已微调的模型。
 
-**1. 准备模型。** 默认配置加载 `models/origin384_v4/20261102-140716/`。如果工作区已有该目录，可以直接启动。新克隆的仓库需要从已有训练环境复制整个模型目录，包括 `model.safetensors`、`config.json` 和分词器文件，并保留相同路径。Git 仓库和 Docker 镜像均不含权重。如果手头只有基础预训练模型，可按下文的[训练与评估](#训练与评估)生成自己的分类模型。
+**1. 准备模型。** 如果 `models/origin384_v4/20261102-140716/` 已包含完整的分类模型，可以直接启动。Git 仓库和 Docker 镜像均不含模型权重。首次部署时，请将已有的分类模型目录（含 `model.safetensors`、`config.json` 和分词器文件）放在上述路径，或用环境变量 `DS_MODEL_DIR` 指定实际目录。运行应用无需训练数据。
 
 **2. 启动服务。**
 
@@ -44,7 +42,7 @@ uv run python scripts/cli.py serve
 
 **3. 导入与导出 CSV。** 打开「CSV 文件」下载示例模板，选择 UTF-8 编码、逗号分隔的文件，点击「开始分析」。表头须有唯一的 `review` 列，其他列可选。浏览器只把评论分批发送给预测接口，默认每批 64 条。空白行会被忽略，评论为空或超长时会提示修正。
 
-可以直接导入 [8 条演示评论](data/example.csv)，体验负面高频词、待复核与无效输入筛选。这些示例不用于计算模型指标。
+模板内置 8 条演示评论，可用于体验负面高频词、待复核与无效输入筛选。分析自己的数据时，保留表头并替换示例行即可。
 
 批量文本和 CSV 结果都能按正面、负面、待复核、低置信度或无效筛选，再按评论关键词搜索。低置信度属于待复核。表格每页 100 条，保留原序号，筛选覆盖全部记录，顶部统计始终显示整批数据。置信度可升序或降序排列，无分数的记录排在最后。导出包含按当前顺序排列的所有匹配记录，点击「重置」可恢复全部记录和原始顺序。
 
@@ -118,7 +116,9 @@ $result.prediction
 
 从差评筛选的角度看，在固定测试回归集的 280 条负面评价中，模型识别出 265 条，漏掉 15 条，另有 29 条正面评价被判为负面。负类精确率为 **90.14%**，召回率为 **94.64%**，F1 为 **92.33%**。这些指标基于原始二分类输出，页面的待复核策略会改变实际展示的数量。
 
-反讽修正后，验证集正类 F1 提高了 0.78 个百分点，测试集正类 F1 下降了 0.45 个百分点。测试结果来自清洗后的固定样本，正负评论各半。完整指标、反讽用例和错例见[训练报告](docs/training_report.md)，输入长度分布见[评论长度报告](docs/review_length_report.md)。
+反讽修正后，验证集正类 F1 提高了 0.78 个百分点，测试集正类 F1 下降了 0.45 个百分点。完整指标、反讽用例和错例见[训练报告](docs/training_report.md)。
+
+测试集正负评论各半，但其中只有 4 条真实评论不超过 32 个字符。表中 AI 编写短评的准确率不能直接代表真实短评的效果。样本来源、数据划分、标签比例和长度分布见[数据报告](data/README.md)。
 
 ## 技术栈
 
@@ -147,8 +147,8 @@ bert_finetune/
 ├── scripts/                       # 训练、评估和部署辅助脚本
 │   └── cli.py                     # train、finetune-irony、evaluate、serve 统一入口
 ├── tests/                         # 自动化测试
-├── docs/                          # 训练报告、评论长度分析和图表
-├── data/                          # 演示 CSV 和本地准备的训练、验证、测试集
+├── docs/                          # API 文档、训练报告、训练曲线和演示截图
+├── data/                          # 数据报告、分布图和本地训练、验证、测试集
 ├── bert-base-chinese/             # 本地准备的预训练模型与分词器
 ├── models/                        # 训练导出或从已有环境复制的分类模型
 ├── runs/                          # 训练生成的配置快照、检查点和指标
@@ -161,35 +161,12 @@ bert_finetune/
 └── docker-compose.local.yml       # 本地开发与热重载配置
 ```
 
-## 训练与评估
+## 应用测试与性能
 
-在根目录准备本地预训练模型 `bert-base-chinese/`（含权重和分词器）。原始评论数据和模型权重不随公开仓库或镜像分发。仅运行推理时只需分类模型和分词器。使用自己的评论训练时，按 [数据准备说明](data/README.md) 创建 `data/train.csv`、`data/dev.csv`、`data/test.csv`，换用其他数据得到的指标会与本页记录不同。
-
-```bash
-uv run python scripts/cli.py train
-```
-
-训练按验证集正类 F1 选择最佳权重，结束时打印模型保存路径。将下面的 `<本次模型目录>` 替换为该路径，评估刚训练的模型。
-
-```bash
-uv run python scripts/cli.py evaluate --model-dir "<本次模型目录>"
-```
-
-要在网页或 API 中使用新模型，将 [config.yaml](config.yaml) 中的 `serving.model_dir` 改为同一路径，再启动或重启服务。如果已设置 `DS_MODEL_DIR`，该环境变量优先。上述 `train` 命令完成基础微调。默认模型额外使用的反讽样例、增量微调和权重融合流程见[反讽微调模块](src/dianping_sentiment/finetune_irony.py)。
-
-| 开发任务 | 命令 |
+| 测试内容 | 命令 |
 |---|---|
 | 后端测试（缺少分类模型时跳过真实权重测试） | `uv run python tests/test_all.py` |
 | CSV、筛选和高频词测试（Node.js 22.7+） | `node --test tests/csv.test.mjs` |
-| 从检查点续训 | `uv run python scripts/cli.py train --resume-from-checkpoint "<检查点目录>"` |
-| 重新训练并按真实评论和编写短评分组评估 | `uv run python scripts/cli.py train --report` |
-
-如需复现反讽修正，使用同一个基础微调目录执行以下两步。候选模型与融合结果分别写入两个新目录，输出目录不能已存在。反讽实验使用项目的固定 CSV 划分和 384 token 上限。
-
-```bash
-uv run python scripts/cli.py finetune-irony --source-model "<本次模型目录>" --output models/irony_candidate
-uv run python scripts/cli.py finetune-irony --source-model "<本次模型目录>" --blend-from models/irony_candidate --blend-alpha 0.65 --output models/irony_blended
-```
 
 ### 单条推理延迟
 

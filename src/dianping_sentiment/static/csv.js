@@ -56,6 +56,20 @@ export function encodeCsv(rows) {
   return "\uFEFF" + rows.map(row => row.map(cell).join(",")).join("\r\n") + "\r\n";
 }
 
+export function templateCsv() {
+  return encodeCsv([
+    ["id", "review"],
+    ["1", "店面不大，现包的虾饺倒是鲜得很，下次还会来"],
+    ["2", "上菜真够快的，隔壁桌都吃完了我的汤还没来"],
+    ["3", "服务态度很差，问个菜名都嫌我烦"],
+    ["4", "中午点了一份牛肉面"],
+    ["5", "服务态度很好，给孩子准备了小碗和勺子"],
+    ["6", "上菜太慢，等到米饭凉了才端来第一道菜"],
+    ["7", "服务态度冷淡，催了三次才拿到菜单"],
+    ["8", "12345"],
+  ]);
+}
+
 export function resultCsv(file, items) {
   const header = [...file.header];
   for (const name of ["情感标签", "置信度", "说明"]) {

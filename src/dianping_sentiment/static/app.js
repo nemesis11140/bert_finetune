@@ -1,7 +1,7 @@
 /* 大众点评客户评价情感分析 —— 页面交互
    纯原生 JS：切页签、调 API、渲染结果。没有构建步骤，改完刷新即可。 */
 
-import { parseReviews, encodeCsv, resultCsv, analyzeReviews } from "./csv.js";
+import { parseReviews, templateCsv, resultCsv, analyzeReviews } from "./csv.js";
 import { filterResults, negativeKeywords, truncationNote } from "./results.js";
 
 const $ = (sel) => document.querySelector(sel);
@@ -282,9 +282,7 @@ function bindCsv() {
   const progress = $("#csv-progress");
   let file;
   $("#csv-template").addEventListener("click", () => {
-    downloadCsv("评论模板.csv", encodeCsv([
-      ["id", "review"], ["1", "菜品新鲜，服务周到"], ["2", "等了很久也没上菜"],
-    ]));
+    downloadCsv("评论模板.csv", templateCsv());
   });
   input.addEventListener("change", async () => {
     const source = input.files[0];

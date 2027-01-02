@@ -1,138 +1,181 @@
-"""Describe cleaned review lengths without changing datasets or resuming training."""
+"""复核固定 CSV 的标签、长度与重复情况，只输出汇总统计和柱状图。"""
 from __future__ import annotations
 
+import argparse
 import bisect
-import collections
 import hashlib
 import json
-from pathlib import Path
 import statistics
 import sys
+from collections import Counter
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT/'src'))
-DATA = ROOT / 'data'
-DOCS = ROOT / 'docs'
+sys.path.insert(0, str(ROOT / "src"))
+DATA = ROOT / "data"
+SPLITS = ("train", "dev", "test")
 BOUNDS = [8, 16, 32, 64, 128, 192, 256, 320, 384]
-BINS = ['1-8', '9-16', '17-32', '33-64', '65-128', '129-192', '193-256', '257-320', '321-384', '>384']
+BINS = [f"{lo + 1}-{hi}" for lo, hi in zip([0, *BOUNDS], BOUNDS)] + [f">{BOUNDS[-1]}"]
 
 
 def describe(values):
     xs = sorted(values)
+    n = len(xs)
+
     def percentile(q):
-        position = (len(xs)-1)*q
+        if not n:
+            return None
+        position = (n - 1) * q
         lo = int(position)
-        hi = min(lo+1, len(xs)-1)
-        return round(xs[lo]+(xs[hi]-xs[lo])*(position-lo), 2)
-    counts = collections.Counter(bisect.bisect_left(BOUNDS, n) for n in values)
-    return dict(n=len(values), min=min(values), mean=round(statistics.mean(values), 2),
-                median=statistics.median(values), p90=percentile(.9), p95=percentile(.95),
-                p99=percentile(.99), max=max(values),
-                bins={name:dict(count=counts[i],percentage=round(counts[i]/len(values)*100,2))
-                      for i,name in enumerate(BINS)})
+        hi = min(lo + 1, n - 1)
+        return round(xs[lo] + (xs[hi] - xs[lo]) * (position - lo), 2)
+
+    counts = Counter(bisect.bisect_left(BOUNDS, x) for x in xs)
+    return dict(
+        n=n, min=min(xs, default=None), max=max(xs, default=None),
+        mean=round(statistics.mean(xs), 2) if n else None,
+        median=statistics.median(xs) if n else None,
+        p90=percentile(.9), p95=percentile(.95), p99=percentile(.99),
+        bins={
+            name: dict(count=counts[i], percentage=round(100 * counts[i] / n, 2) if n else None)
+            for i, name in enumerate(BINS)
+        },
+    )
 
 
-def main():
+def summarize(items):
+    labels = Counter(r["label"] for r in items)
+    return dict(
+        labels={label: labels[label] for label in (0, 1)},
+        characters=describe(r["characters"] for r in items),
+        tokens=describe(r["tokens"] for r in items),
+        short_le32_chars=sum(r["characters"] <= 32 for r in items),
+        short_le64_chars=sum(r["characters"] <= 64 for r in items),
+    )
+
+
+def collect():
     from tokenizers import Tokenizer
-    tokenizer = Tokenizer.from_file(str(ROOT/'bert-base-chinese/tokenizer.json'))
+    from dianping_sentiment.data import load_items
+    from dianping_sentiment.training_report import normalized
+
+    tokenizer = Tokenizer.from_file(str(ROOT / "bert-base-chinese/tokenizer.json"))
     tokenizer.no_truncation()
     tokenizer.no_padding()
-    from dianping_sentiment.data import load_items
-    paths=[DATA/f'{s}.csv' for s in ('train','dev','test')]
-    hashes={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
-    rows={s:load_items(DATA/f'{s}.csv') for s in ('train','dev','test')}
-    for items in rows.values():
-        for r in items:
-            r['characters']=len(r['text'])
-            r['tokens']=len(tokenizer.encode(r['text']).ids)
-    rows['all']=sum((rows[s] for s in ('train','dev','test')),[])
-    result=dict(character_definition='Python len(text), including punctuation, internal spaces and omission markers',
-                token_definition='local bert-base-chinese tokenizer.json, includes CLS/SEP; no padding or truncation',
-                unit='one review record, not punctuation-delimited sentences',
-                percentile_method='linear interpolation at (n-1)*q',source_sha256=hashes,splits={})
-    for split,items in rows.items():
-        summary={}
-        for source,selected in [('all',items),('real',[r for r in items if r['dataset']=='origin_real_v1']),
-                                ('authored_short',[r for r in items if r['dataset'].startswith('authored_short_')])]:
-            summary[source]=dict(labels=dict(collections.Counter(r['label'] for r in selected)),
-                characters=describe([r['characters'] for r in selected]),tokens=describe([r['tokens'] for r in selected]),
-                short_le32_chars=sum(r['characters']<=32 for r in selected),
-                short_le64_chars=sum(r['characters']<=64 for r in selected))
-        result['splits'][split]=summary
-    assert hashes=={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
-    result['datasets_unchanged']=True
-    plot(result)
-    report(result)
-    print(json.dumps(result['splits'],ensure_ascii=False,indent=2))
+    paths = {s: DATA / f"{s}.csv" for s in SPLITS}
+
+    def fingerprints():
+        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths.values()}
+
+    hashes = fingerprints()
+    rows = {s: load_items(path) for s, path in paths.items()}
+    rows["all"] = [r for s in SPLITS for r in rows[s]]
+    for row in rows["all"]:
+        row["characters"] = len(row["text"])
+        row["tokens"] = len(tokenizer.encode(row["text"]).ids)
+
+    splits = {}
+    for split, items in rows.items():
+        ids = [r.get("id", "").strip() for r in items]
+        valid_ids = [value for value in ids if value]
+        texts = [normalized(r["text"]) for r in items]
+        authored = [r for r in items if r.get("dataset", "").startswith("authored_short_")]
+        real = [r for r in items if r.get("dataset", "origin_real_v1") == "origin_real_v1"]
+        if len(authored) + len(real) != len(items):
+            raise ValueError(f"{split} 含未知来源，请先核对 dataset 字段")
+        splits[split] = dict(
+            share_pct=round(100 * len(items) / len(rows["all"]), 2),
+            missing_ids=ids.count(""),
+            duplicate_ids=len(valid_ids) - len(set(valid_ids)),
+            duplicate_texts=len(texts) - len(set(texts)),
+            placeholders=sum(t in {"nan", "null", "none", "na", "n/a"} for t in texts),
+            no_chinese=sum(not any("\u3400" <= c <= "\u4dbf" or "\u4e00" <= c <= "\u9fff" for c in t) for t in texts),
+            replacement_chars=sum("\ufffd" in t for t in texts),
+            all=summarize(items), real=summarize(real), authored_short=summarize(authored),
+        )
+
+    if hashes != fingerprints():
+        raise RuntimeError("统计期间 CSV 发生变化，请重新运行")
+    return dict(
+        character_definition="Python len(text), including punctuation, internal spaces and omission markers",
+        token_definition="local bert-base-chinese tokenizer.json, includes CLS/SEP; no padding or truncation",
+        unit="one review record, not punctuation-delimited sentences",
+        percentile_method="linear interpolation at (n-1)*q",
+        source_sha256=hashes, datasets_unchanged=True, splits=splits,
+    )
 
 
-def plot(result):
+def plot(result, output_dir):
     import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    font=Path('C:/Windows/Fonts/msyh.ttc')
-    if font.exists():
-        from matplotlib import font_manager
-        font_manager.fontManager.addfont(str(font))
-        plt.rcParams['font.family']=font_manager.FontProperties(fname=str(font)).get_name()
-    plt.rcParams['axes.unicode_minus']=False
-    colors={'train':'#287f97','dev':'#c18432','test':'#8b699a'}
-    titles={'characters':'字符长度','tokens':'BERT token 长度（含特殊 token）'}
-    fig,axes=plt.subplots(2,2,figsize=(15,8),layout='constrained')
-    for row,source in enumerate(('all','real')):
-        for col,measure in enumerate(('characters','tokens')):
-            ax=axes[row,col]
-            for j,split in enumerate(('train','dev','test')):
-                stat=result['splits'][split][source][measure]
-                ax.bar([i+(j-1)*.25 for i in range(len(BINS))],
-                       [stat['bins'][name]['percentage'] for name in BINS],width=.25,
-                       label=f'{split} (n={stat["n"]:,})',color=colors[split])
-            ax.set_xticks(range(len(BINS)),BINS,rotation=35,ha='right')
-            ax.set_ylabel('占各集合样本比例 (%)')
-            ax.set_title(('全部样本' if source=='all' else '仅真实评论')+' · '+titles[measure],fontsize=12)
-            ax.spines[['top','right']].set_visible(False)
-            ax.grid(axis='y',alpha=.2);ax.set_axisbelow(True)
-            ax.legend(fontsize=9)
-    fig.suptitle('清洗后评论长度分布',fontsize=18)
-    fig.savefig(DOCS/'review_length_distribution.png',dpi=160)
+    matplotlib.use("Agg")
+    from matplotlib import font_manager, pyplot as plt
+    from matplotlib.ticker import MaxNLocator, StrMethodFormatter
+
+    for family in ("Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "WenQuanYi Micro Hei"):
+        if family in font_manager.get_font_names():
+            plt.rcParams["font.family"] = family
+            break
+    else:
+        raise RuntimeError("绘制中文图表需要安装中文字体，例如 Noto Sans CJK SC")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    splits = result["splits"]
+    ink, muted = "#172e45", "#496078"
+
+    def format_axis(ax, title, maximum):
+        ax.set_title(title, loc="left", fontsize=14, fontweight="bold", color=ink, pad=20)
+        ax.set_ylim(0, max(1, maximum * 1.18))
+        ax.set_ylabel("评论数（条）", color=muted)
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
+        ax.yaxis.set_major_formatter(StrMethodFormatter("{x:,.0f}"))
+        ax.grid(axis="y", color="#e4ebf2")
+        ax.set_axisbelow(True)
+        ax.spines[:].set_visible(False)
+        ax.tick_params(length=0, colors=muted, pad=7)
+        ax.legend(loc="lower right", bbox_to_anchor=(1, 1.015),
+                  ncols=2, frameon=False, labelcolor=ink, handlelength=1.3)
+
+    fig, ax = plt.subplots(figsize=(10.4, 4.3), layout="constrained")
+    for label, name, color, offset in [(1, "正面", "#108474", -.16), (0, "负面", "#d36341", .16)]:
+        counts = [splits[s]["all"]["labels"][label] for s in SPLITS]
+        bars = ax.bar([i + offset for i in range(3)], counts, width=.29,
+                      color=color, label=f"{name}  {sum(counts):,} 条")
+        ax.bar_label(bars, labels=[f"{n:,}" for n in counts], padding=4, color=ink, fontsize=11)
+    names = ["训练集", "验证集", "测试集"]
+    ax.set_xticks(range(3), [f"{name}  ·  {splits[s]['share_pct']:.2f}%"
+                              for name, s in zip(names, SPLITS)])
+    maximum = max(max(splits[s]["all"]["labels"].values()) for s in SPLITS)
+    format_axis(ax, "各集合的正负标签分布", maximum)
+    fig.savefig(output_dir / "label_distribution.png", dpi=160, pad_inches=.15, bbox_inches="tight")
+    plt.close(fig)
+
+    fig, axes = plt.subplots(2, 1, figsize=(11.5, 7.5), layout="constrained")
+    groups = splits["all"]
+    for ax, measure, title in zip(axes, ("characters", "tokens"),
+                                  ("评论长度（字符）", "模型输入长度（token，含特殊标记）")):
+        def counts_for(source):
+            return [groups[source][measure]["bins"][name]["count"] for name in BINS]
+
+        real = counts_for("real")
+        total = counts_for("all")
+        ax.bar(BINS, real, width=.68, color="#236583", label="真实评论")
+        bars = ax.bar(BINS, counts_for("authored_short"), width=.68, bottom=real,
+                      color="#e69a3c", label="AI 编写短评")
+        ax.bar_label(bars, labels=[f"{n:,}" for n in total], padding=3, color=ink, fontsize=10)
+        format_axis(ax, title, max(total))
+    fig.savefig(output_dir / "review_length_distribution.png", dpi=160,
+                pad_inches=.15, bbox_inches="tight")
     plt.close(fig)
 
 
-def report(result):
-    lines=['# 清洗后评论长度统计','',
-           '统计单位为一条评论，并非按标点拆分后的单句。字符数包含标点、内部空格及抽取省略标记；token 长度包含 [CLS]/[SEP]，统计时不补齐、不截断。',
-           '统计基于当前 data/train.csv、dev.csv、test.csv，数据文件未改动。','',
-           '| 集合 | n | 字符均值 | 字符中位数 | 字符P90 | 字符P95 | 字符范围 | token均值 | token中位数 | tokenP95 | token范围 |',
-           '|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---|']
-    for split,groups in result['splits'].items():
-        c=groups['all']['characters'];t=groups['all']['tokens']
-        lines.append(f'| {split} | {c["n"]} | {c["mean"]} | {c["median"]} | {c["p90"]} | {c["p95"]} | {c["min"]}–{c["max"]} | {t["mean"]} | {t["median"]} | {t["p95"]} | {t["min"]}–{t["max"]} |')
-    for measure,title in [('characters','字符'),('tokens','token')]:
-        lines+=['',f'## {title}长度分布','', '| 区间 | train | dev | test | 合计 |','|---|---:|---:|---:|---:|']
-        for name in BINS:
-            cells=[]
-            for split in result['splits']:
-                b=result['splits'][split]['all'][measure]['bins'][name]
-                cells.append(f'{b["count"]} ({b["percentage"]:.2f}%)')
-            lines.append('| '+name+' | '+' | '.join(cells)+' |')
-    lines+=['','## 真实评论与编写短评','',
-            '| 集合 | 来源 | n | 字符均值 | 字符中位数 | ≤32字符 | ≤64字符 | token均值 |',
-            '|---|---|---:|---:|---:|---:|---:|---:|']
-    for split,groups in result['splits'].items():
-        for source in ('real','authored_short'):
-            g=groups[source];c=g['characters']
-            lines.append(f'| {split} | {source} | {c["n"]} | {c["mean"]} | {c["median"]} | {g["short_le32_chars"]} | {g["short_le64_chars"]} | {g["tokens"]["mean"]} |')
-    all_stats=result['splits']['all']['all']
-    lines+=['','![评论长度分布](review_length_distribution.png)','',
-        f'共 {all_stats["characters"]["n"]} 条；最长 {all_stats["characters"]["max"]} 字符、{all_stats["tokens"]["max"]} token。当前 max_len=384 下，没有因 token 长度超限而必须截断的样本。',
-        '字符数和 token 数不能混用；例如非中文字符和省略标记可能采用不同的切分方式。',
-        '≤32字符包含原有AI编写短评，也包含清洗后变短的真实评论，应按来源分别解读。',
-        '分位数采用线性插值。',
-        '本次未启动或恢复训练。','']
-    (DOCS/'review_length_report.md').write_text('\n'.join(lines),encoding='utf-8')
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, default=DATA, help="两张柱状图的输出目录")
+    args = parser.parse_args()
+    result = collect()
+    plot(result, args.output_dir)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
-if __name__=='__main__':
-    import sys
-    if hasattr(sys.stdout,'reconfigure'):sys.stdout.reconfigure(encoding='utf-8')
+if __name__ == "__main__":
     main()

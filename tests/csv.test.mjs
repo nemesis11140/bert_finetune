@@ -1,7 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { filterResults, negativeKeywords, truncationNote } from "../src/dianping_sentiment/static/results.js";
-import { parseReviews, encodeCsv, analyzeReviews, resultCsv } from "../src/dianping_sentiment/static/csv.js";
+import { parseReviews, encodeCsv, templateCsv, analyzeReviews, resultCsv } from "../src/dianping_sentiment/static/csv.js";
+
+test("downloadable template imports the eight demo reviews in order", () => {
+  const file = parseReviews(templateCsv(), 4096);
+  assert.deepEqual(file.header, ["id", "review"]);
+  assert.deepEqual(file.rows.map(row => row[0]), ["1", "2", "3", "4", "5", "6", "7", "8"]);
+  assert.match(file.texts[2], /服务态度/);
+  assert.match(file.texts[6], /服务态度/);
+  assert.equal(file.texts[7], "12345");
+});
 
 test("CSV preserves IDs, quoted fields and order across batches", async () => {
   const file = parseReviews('\uFEFFid,review,置信度\r\n01,"好吃, ""赞""",a\r\n\r\n02,"太慢\r\n失望",b\r\n03,好,c', 20);
